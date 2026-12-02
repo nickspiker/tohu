@@ -1232,7 +1232,7 @@ pub mod device {
     pub const PAPERS_LABEL: &[u8] = b"tohu.device-papers.v0:";
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    pub use tpm::{tpm_hmac, tpm_plate, tpm_root};
+    pub use tpm::{tpm_hmac, tpm_nv_define, tpm_nv_probe, tpm_nv_read, tpm_nv_undefine, tpm_nv_write, tpm_plate, tpm_random, tpm_root, NV_PROBE_INDEX};
 
     /// The TPM 2.0 plate on Linux (docs/oracle-hardening.md): the endorsement key's public half, derived by the chip from its endorsement seed every time it is asked, so nothing is stored anywhere; hashed into 32 bytes.
     /// It survives an OS reinstall and a TPM clear, and only a firmware TPM reset or a logic board swap changes it. It is reported, not answered: a plate, not a proof.
@@ -1575,6 +1575,196 @@ pub mod device {
             tpm_hmac(ROOT_LABEL)
         }
 
+        // ---- NV storage: the chip-held vault salt (photon docs/global-vault.md "Per-domain separation"; the 2026-11-24 decision) ----
+        const CC_NV_UNDEFINE_SPACE: u32 = 0x0000_0122;
+        const CC_NV_DEFINE_SPACE: u32 = 0x0000_012A;
+        const CC_NV_WRITE: u32 = 0x0000_0137;
+        const CC_NV_READ: u32 = 0x0000_014E;
+        const CC_GET_RANDOM: u32 = 0x0000_017B;
+        const RH_OWNER: u32 = 0x4000_0001;
+        /// TPMA_NV ownerWrite | ownerRead | noDA: written and read under the storage hierarchy's own authorization, with no dictionary-attack counter charged against it.
+        const NV_ATTRIBUTES: u32 = 0x0202_0002;
+        /// The password session on a hierarchy with an empty authorization: TPM_RS_PW, no nonce, no attributes, no hmac.
+        const PW_SESSION: [u8; 9] = [0x40, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00];
+        /// Where the probe keeps its 32 bytes for the length of one run: the owner-defined index range, a value no other software is known to use.
+        pub const NV_PROBE_INDEX: u32 = 0x0150_0001;
+
+        /// A command from its tag, code and body: the ten-byte header carries the whole length.
+        fn framed(tag: u16, cc: u32, body: &[u8]) -> Vec<u8> {
+            let mut cmd = Vec::with_capacity(10 + body.len());
+            cmd.extend_from_slice(&tag.to_be_bytes());
+            cmd.extend_from_slice(&((10 + body.len()) as u32).to_be_bytes());
+            cmd.extend_from_slice(&cc.to_be_bytes());
+            cmd.extend_from_slice(body);
+            cmd
+        }
+
+        /// The handles and the one password session every owner-authorized NV command opens with.
+        fn owner_nv_prefix(index: Option<u32>) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&RH_OWNER.to_be_bytes());
+            if let Some(i) = index {
+                body.extend_from_slice(&i.to_be_bytes());
+            }
+            body.extend_from_slice(&(PW_SESSION.len() as u32).to_be_bytes());
+            body.extend_from_slice(&PW_SESSION);
+            body
+        }
+
+        /// `TPM2_NV_DefineSpace` under the storage hierarchy: `size` bytes at `index`, an empty index authorization, SHA-256 name, [`NV_ATTRIBUTES`].
+        pub(super) fn nv_define_command(index: u32, size: u16) -> Vec<u8> {
+            let mut body = owner_nv_prefix(None);
+            // auth: TPM2B_AUTH, empty.
+            body.extend_from_slice(&0u16.to_be_bytes());
+            let mut public = Vec::new();
+            public.extend_from_slice(&index.to_be_bytes());
+            public.extend_from_slice(&ALG_SHA256.to_be_bytes());
+            public.extend_from_slice(&NV_ATTRIBUTES.to_be_bytes());
+            // authPolicy: TPM2B_DIGEST, empty.
+            public.extend_from_slice(&0u16.to_be_bytes());
+            public.extend_from_slice(&size.to_be_bytes());
+            body.extend_from_slice(&(public.len() as u16).to_be_bytes());
+            body.extend_from_slice(&public);
+            framed(ST_SESSIONS, CC_NV_DEFINE_SPACE, &body)
+        }
+
+        /// `TPM2_NV_Write` of `data` at offset 0, the storage hierarchy authorizing.
+        pub(super) fn nv_write_command(index: u32, data: &[u8]) -> Vec<u8> {
+            let mut body = owner_nv_prefix(Some(index));
+            body.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            body.extend_from_slice(data);
+            body.extend_from_slice(&0u16.to_be_bytes());
+            framed(ST_SESSIONS, CC_NV_WRITE, &body)
+        }
+
+        /// `TPM2_NV_Read` of `size` bytes at offset 0, the storage hierarchy authorizing.
+        pub(super) fn nv_read_command(index: u32, size: u16) -> Vec<u8> {
+            let mut body = owner_nv_prefix(Some(index));
+            body.extend_from_slice(&size.to_be_bytes());
+            body.extend_from_slice(&0u16.to_be_bytes());
+            framed(ST_SESSIONS, CC_NV_READ, &body)
+        }
+
+        /// `TPM2_NV_UndefineSpace`: the index and its bytes gone from the chip.
+        pub(super) fn nv_undefine_command(index: u32) -> Vec<u8> {
+            framed(ST_SESSIONS, CC_NV_UNDEFINE_SPACE, &owner_nv_prefix(Some(index)))
+        }
+
+        /// `TPM2_GetRandom`: `n` bytes from the chip's generator, no session.
+        pub(super) fn get_random_command(n: u16) -> Vec<u8> {
+            framed(ST_NO_SESSIONS, CC_GET_RANDOM, &n.to_be_bytes())
+        }
+
+        /// A TPM2B at `at` in a response: its u16 size, then its bytes.
+        fn parse_tpm2b(resp: &[u8], at: usize) -> io::Result<Vec<u8>> {
+            // WHY: the response is untrusted length-prefixed input from a device; a short or hostile reply must be an error, not a slice panic.
+            if resp.len() < at + 2 {
+                return Err(io::Error::other("tpm: response too short for its buffer"));
+            }
+            let size = u16::from_be_bytes([resp[at], resp[at + 1]]) as usize;
+            if resp.len() < at + 2 + size {
+                return Err(io::Error::other("tpm: buffer runs past the response"));
+            }
+            Ok(resp[at + 2..at + 2 + size].to_vec())
+        }
+
+        /// `n` bytes of the chip's randomness (at most one TPM2B_DIGEST, 64 bytes on every chip).
+        pub fn tpm_random(n: u16) -> io::Result<Vec<u8>> {
+            // WHY: the chip answers at most one digest's worth per call; asking for more is a caller error, said so rather than a short read mistaken for the whole.
+            if n > 64 {
+                return Err(io::Error::other("tpm: GetRandom of more than 64 bytes"));
+            }
+            let mut chip = Chip::open()?;
+            let resp = chip.transact(&get_random_command(n))?;
+            // Header 10, then the TPM2B (no session area on a no-sessions command).
+            parse_tpm2b(&resp, 10)
+        }
+
+        pub fn tpm_nv_define(index: u32, size: u16) -> io::Result<()> {
+            Chip::open()?.transact(&nv_define_command(index, size)).map(|_| ())
+        }
+
+        pub fn tpm_nv_write(index: u32, data: &[u8]) -> io::Result<()> {
+            // WHY: one NV write carries at most a TPM2B_MAX_NV_BUFFER; the salt is 32 bytes.
+            if data.len() > 1 << 10 {
+                return Err(io::Error::other("tpm: NV write longer than one buffer"));
+            }
+            Chip::open()?.transact(&nv_write_command(index, data)).map(|_| ())
+        }
+
+        pub fn tpm_nv_read(index: u32, size: u16) -> io::Result<Vec<u8>> {
+            let resp = Chip::open()?.transact(&nv_read_command(index, size))?;
+            // Header 10, parameterSize 4, then the TPM2B.
+            parse_tpm2b(&resp, 14)
+        }
+
+        pub fn tpm_nv_undefine(index: u32) -> io::Result<()> {
+            Chip::open()?.transact(&nv_undefine_command(index)).map(|_| ())
+        }
+
+        /// THE NV PROBE (2026-12-02): may a user process keep a destroyable salt in this chip's NV storage under the storage hierarchy's empty authorization? Define 32 bytes at [`NV_PROBE_INDEX`], write 32 chip-random bytes, read them back, undefine, and report each step with the chip's response code; a leftover index from an earlier run is undefined first. Nothing stays in the chip after it.
+        pub fn tpm_nv_probe() -> String {
+            let mut out = String::new();
+            let mut say = |line: String| {
+                out.push_str(&line);
+                out.push('\n');
+            };
+            let open = match Chip::open() {
+                Ok(_) => "the chip opens",
+                Err(e) => {
+                    say(format!("tpm: no chip for this process ({e})"));
+                    return out;
+                }
+            };
+            say(open.to_string());
+            match tpm_random(32) {
+                Ok(r) => say(format!("GetRandom 32: ok ({} bytes)", r.len())),
+                Err(e) => say(format!("GetRandom 32: {e}")),
+            }
+            // A probe index left behind by a run that died midway is cleared first; an absent index answers with a handle error, which is the expected answer here.
+            match tpm_nv_undefine(NV_PROBE_INDEX) {
+                Ok(()) => say("UndefineSpace (leftover): removed an index an earlier run left".to_string()),
+                Err(e) => say(format!("UndefineSpace (leftover): {e} (expected when none was left)")),
+            }
+            match tpm_nv_define(NV_PROBE_INDEX, 32) {
+                Ok(()) => say("DefineSpace 32 bytes under the storage hierarchy, empty auth: ok".to_string()),
+                Err(e) => {
+                    say(format!("DefineSpace: {e}"));
+                    say("verdict: NV is NOT open to this process; the salt on this platform needs another home".to_string());
+                    return out;
+                }
+            }
+            let salt: Vec<u8> = match tpm_random(32) {
+                Ok(r) if r.len() == 32 => r,
+                _ => (0u8..32).collect(),
+            };
+            let mut wrote = false;
+            match tpm_nv_write(NV_PROBE_INDEX, &salt) {
+                Ok(()) => {
+                    wrote = true;
+                    say("NV_Write 32 bytes: ok".to_string());
+                }
+                Err(e) => say(format!("NV_Write: {e}")),
+            }
+            if wrote {
+                match tpm_nv_read(NV_PROBE_INDEX, 32) {
+                    Ok(back) if back == salt => say("NV_Read 32 bytes: ok, the bytes written came back".to_string()),
+                    Ok(back) => say(format!("NV_Read: {} bytes came back and they differ from what was written", back.len())),
+                    Err(e) => say(format!("NV_Read: {e}")),
+                }
+            }
+            match tpm_nv_undefine(NV_PROBE_INDEX) {
+                Ok(()) => say("UndefineSpace: ok, nothing of the probe stays in the chip".to_string()),
+                Err(e) => say(format!("UndefineSpace: {e} (the probe index may still be defined)")),
+            }
+            match tpm_nv_read(NV_PROBE_INDEX, 32) {
+                Ok(_) => say("NV_Read after undefine: the bytes STILL read (unexpected)".to_string()),
+                Err(e) => say(format!("NV_Read after undefine: {e} (expected: the index is gone)")),
+            }
+            say(if wrote { "verdict: NV holds a destroyable salt for this process on this machine".to_string() } else { "verdict: NV defines but does not write for this process".to_string() });
+            out
+        }
+
         #[cfg(test)]
         mod tests {
             use super::*;
@@ -1597,6 +1787,33 @@ pub mod device {
                 // Template: 2 type + 2 nameAlg + 4 attributes + 2 + 32 policy + 2 + 2 + 2 + 2 + 2 + 4 parms + 2 + 256 unique.
                 assert_eq!(public_len, 2 + 2 + 4 + 2 + 32 + 2 + 2 + 2 + 2 + 2 + 4 + 2 + 256);
                 assert_eq!(cmd.len(), 35 + public_len + 2 + 4);
+            }
+
+            /// Each NV command's header length agrees with its bytes, its code is the one Part 3 names, and the storage hierarchy opens every owner-authorized one with the password session.
+            #[test]
+            fn nv_commands_are_well_formed() {
+                for (cmd, cc) in [
+                    (nv_define_command(0x0150_0001, 32), CC_NV_DEFINE_SPACE),
+                    (nv_write_command(0x0150_0001, &[7u8; 32]), CC_NV_WRITE),
+                    (nv_read_command(0x0150_0001, 32), CC_NV_READ),
+                    (nv_undefine_command(0x0150_0001), CC_NV_UNDEFINE_SPACE),
+                ] {
+                    assert_eq!(&cmd[..2], &ST_SESSIONS.to_be_bytes());
+                    assert_eq!(u32::from_be_bytes([cmd[2], cmd[3], cmd[4], cmd[5]]) as usize, cmd.len());
+                    assert_eq!(&cmd[6..10], &cc.to_be_bytes());
+                    assert_eq!(&cmd[10..14], &RH_OWNER.to_be_bytes());
+                }
+                let define = nv_define_command(0x0150_0001, 32);
+                // After the handle: the 9-byte session (size 4 + 9), the empty auth (2), then the TPM2B_NV_PUBLIC of 14 bytes.
+                assert_eq!(&define[14..18], &9u32.to_be_bytes());
+                assert_eq!(&define[27..29], &0u16.to_be_bytes());
+                assert_eq!(&define[29..31], &14u16.to_be_bytes());
+                assert_eq!(&define[31..35], &0x0150_0001u32.to_be_bytes());
+                assert_eq!(&define[37..41], &NV_ATTRIBUTES.to_be_bytes());
+                assert_eq!(&define[43..45], &32u16.to_be_bytes());
+                let random = get_random_command(32);
+                assert_eq!(&random[..2], &ST_NO_SESSIONS.to_be_bytes());
+                assert_eq!(random.len(), 12);
             }
 
             /// The keyed-hash template and the HMAC command sit where Part 3 puts them; a digest response of the wrong size is refused.
