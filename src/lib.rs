@@ -1232,7 +1232,297 @@ pub mod device {
     pub const PAPERS_LABEL: &[u8] = b"tohu.device-papers.v0:";
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    pub use tpm::{tpm_hmac, tpm_nv_define, tpm_nv_probe, tpm_nv_read, tpm_nv_undefine, tpm_nv_write, tpm_plate, tpm_random, tpm_root, NV_PROBE_INDEX};
+    pub use tpm::{tpm_hmac, tpm_nv_define, tpm_nv_probe, tpm_nv_read, tpm_nv_undefine, tpm_nv_write, tpm_plate, tpm_random, tpm_root, NV_PROBE_INDEX, NV_SALT_INDEX};
+
+    /// The device's CHIP-HELD VAULT SALT (photon docs/global-vault.md "Per-domain separation", the 2026-11-24 decision): 32 bytes only this chip produces, minted at the first ask, destroyed by [`chip_salt_destroy`] (the shred: the sealed values on disk are dead whatever the flash remembers).
+    /// Linux: 32 chip-random bytes in an owner-defined NV index ([`tpm::NV_SALT_INDEX`]). Windows: the hash of a Platform Crypto Provider RSA key's deterministic signature over a fixed label, since TBS blocks `NV_DefineSpace` to a user process (TBS_E_COMMAND_BLOCKED, probed 2026-12-02).
+    /// Err when the machine has no chip this process may use; the caller then keeps its salt in the vault's device scope.
+    #[cfg(target_os = "linux")]
+    pub fn chip_salt() -> io::Result<[u8; 32]> {
+        tpm::nv_salt()
+    }
+
+    /// Destroy the chip-held salt: the index undefined. Every value sealed with it is unreadable from here on.
+    #[cfg(target_os = "linux")]
+    pub fn chip_salt_destroy() -> io::Result<()> {
+        tpm::tpm_nv_undefine(tpm::NV_SALT_INDEX)
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn chip_salt() -> io::Result<[u8; 32]> {
+        pcp::pcp_salt(pcp::SALT_KEY)
+    }
+
+    /// Destroy the chip-held salt: the key deleted from the provider. Every value sealed with it is unreadable from here on.
+    #[cfg(target_os = "windows")]
+    pub fn chip_salt_destroy() -> io::Result<()> {
+        pcp::pcp_salt_destroy(pcp::SALT_KEY)
+    }
+
+    #[cfg(target_os = "windows")]
+    pub use pcp::pcp_probe;
+
+    /// The Platform Crypto Provider (CNG, `ncrypt.dll` loaded at run time like `tbs.dll`): a TPM-backed RSA key a user process may create, use and delete without elevation, which is what Windows leaves open where it blocks NV storage.
+    /// The salt is the hash of the key's PKCS#1 v1.5 signature over a fixed label: deterministic for RSA with that padding (ECDSA and PSS are not), so the same salt comes back while the key exists, and none after it is deleted. The key is the user's (its wrapped blob lives in the profile), so the salt is per Windows user, as the device vault is.
+    #[cfg(target_os = "windows")]
+    mod pcp {
+        use std::io;
+
+        type Module = *mut core::ffi::c_void;
+        /// NCRYPT_HANDLE, a ULONG_PTR.
+        type Handle = usize;
+        /// SECURITY_STATUS, an HRESULT-shaped LONG; zero is success.
+        type Status = i32;
+        type OpenStorageProvider = unsafe extern "system" fn(*mut Handle, *const u16, u32) -> Status;
+        type CreatePersistedKey = unsafe extern "system" fn(Handle, *mut Handle, *const u16, *const u16, u32, u32) -> Status;
+        type SetProperty = unsafe extern "system" fn(Handle, *const u16, *const u8, u32, u32) -> Status;
+        type FinalizeKey = unsafe extern "system" fn(Handle, u32) -> Status;
+        type OpenKey = unsafe extern "system" fn(Handle, *mut Handle, *const u16, u32, u32) -> Status;
+        type SignHash = unsafe extern "system" fn(Handle, *const Pkcs1PaddingInfo, *const u8, u32, *mut u8, u32, *mut u32, u32) -> Status;
+        type DeleteKey = unsafe extern "system" fn(Handle, u32) -> Status;
+        type FreeObject = unsafe extern "system" fn(Handle) -> Status;
+
+        /// BCRYPT_PKCS1_PADDING_INFO: the digest algorithm named in the DigestInfo the padding prepends.
+        #[repr(C)]
+        struct Pkcs1PaddingInfo {
+            alg_id: *const u16,
+        }
+        const BCRYPT_PAD_PKCS1: u32 = 0x0000_0002;
+        /// NTE_BAD_KEYSET: no key of that name for this user.
+        const NTE_BAD_KEYSET: Status = 0x8009_0016u32 as Status;
+        const PROVIDER: &str = "Microsoft Platform Crypto Provider";
+        /// The salt key's name in the user's key store; versioned like every context in the crate.
+        pub(super) const SALT_KEY: &str = "tohu.vault-salt.v0";
+        /// The probe's key: made, used and deleted in one run, never the salt's.
+        pub(super) const PROBE_KEY: &str = "tohu.vault-salt.probe";
+        /// What the key signs: a fixed label, pre-hashed here; the padding names SHA-256 for the DigestInfo and the chip pads whatever 32 bytes it is handed.
+        const LABEL: &[u8] = b"tohu.vault-salt.v0:label";
+        /// NCRYPT_ALLOW_SIGNING_FLAG for the "Key Usage" property: the key signs and does nothing else.
+        const ALLOW_SIGNING: u32 = 0x0000_0002;
+        const RSA_BITS: u32 = 2048;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryW(name: *const u16) -> Module;
+            fn GetProcAddress(module: Module, name: *const u8) -> *const core::ffi::c_void;
+        }
+
+        fn wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(core::iter::once(0)).collect()
+        }
+
+        fn status(what: &str, rc: Status) -> io::Result<()> {
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!("pcp: {what} refused ({:#010x})", rc as u32)))
+            }
+        }
+
+        struct Ncrypt {
+            open_provider: OpenStorageProvider,
+            create: CreatePersistedKey,
+            set_property: SetProperty,
+            finalize: FinalizeKey,
+            open_key: OpenKey,
+            sign: SignHash,
+            delete: DeleteKey,
+            free: FreeObject,
+        }
+
+        impl Ncrypt {
+            fn load() -> io::Result<Ncrypt> {
+                let name = wide("ncrypt.dll");
+                // SAFETY: a NUL-terminated wide string; a null module means CNG is absent, reported as an error.
+                let module = unsafe { LoadLibraryW(name.as_ptr()) };
+                if module.is_null() {
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "pcp: ncrypt.dll is not present"));
+                }
+                // SAFETY: the names are NUL-terminated byte strings and the module is live; the function types are the documented CNG signatures.
+                unsafe {
+                    let get = |n: &[u8]| GetProcAddress(module, n.as_ptr());
+                    let entries = [
+                        get(b"NCryptOpenStorageProvider\0"),
+                        get(b"NCryptCreatePersistedKey\0"),
+                        get(b"NCryptSetProperty\0"),
+                        get(b"NCryptFinalizeKey\0"),
+                        get(b"NCryptOpenKey\0"),
+                        get(b"NCryptSignHash\0"),
+                        get(b"NCryptDeleteKey\0"),
+                        get(b"NCryptFreeObject\0"),
+                    ];
+                    if entries.iter().any(|e| e.is_null()) {
+                        return Err(io::Error::new(io::ErrorKind::NotFound, "pcp: ncrypt.dll lacks a CNG entry point"));
+                    }
+                    Ok(Ncrypt {
+                        open_provider: core::mem::transmute::<*const core::ffi::c_void, OpenStorageProvider>(entries[0]),
+                        create: core::mem::transmute::<*const core::ffi::c_void, CreatePersistedKey>(entries[1]),
+                        set_property: core::mem::transmute::<*const core::ffi::c_void, SetProperty>(entries[2]),
+                        finalize: core::mem::transmute::<*const core::ffi::c_void, FinalizeKey>(entries[3]),
+                        open_key: core::mem::transmute::<*const core::ffi::c_void, OpenKey>(entries[4]),
+                        sign: core::mem::transmute::<*const core::ffi::c_void, SignHash>(entries[5]),
+                        delete: core::mem::transmute::<*const core::ffi::c_void, DeleteKey>(entries[6]),
+                        free: core::mem::transmute::<*const core::ffi::c_void, FreeObject>(entries[7]),
+                    })
+                }
+            }
+
+            fn provider(&self) -> io::Result<Handle> {
+                let mut h: Handle = 0;
+                let name = wide(PROVIDER);
+                // SAFETY: the out-pointer and the wide string are valid for the call.
+                status("OpenStorageProvider", unsafe { (self.open_provider)(&mut h, name.as_ptr(), 0) })?;
+                Ok(h)
+            }
+
+            /// The named key for this user, or None when there is none.
+            fn open(&self, provider: Handle, key_name: &str) -> io::Result<Option<Handle>> {
+                let mut h: Handle = 0;
+                let name = wide(key_name);
+                // SAFETY: valid handles and a NUL-terminated wide name.
+                let rc = unsafe { (self.open_key)(provider, &mut h, name.as_ptr(), 0, 0) };
+                if rc == NTE_BAD_KEYSET {
+                    return Ok(None);
+                }
+                status("OpenKey", rc)?;
+                Ok(Some(h))
+            }
+
+            /// A fresh RSA-2048 signing key of that name, made in the chip (the slow step, seconds on some TPMs).
+            fn create(&self, provider: Handle, key_name: &str) -> io::Result<Handle> {
+                let mut h: Handle = 0;
+                let (alg, name) = (wide("RSA"), wide(key_name));
+                // SAFETY: valid handles and NUL-terminated wide strings; the property values are the documented DWORDs.
+                unsafe {
+                    status("CreatePersistedKey", (self.create)(provider, &mut h, alg.as_ptr(), name.as_ptr(), 0, 0))?;
+                    let length = wide("Length");
+                    status("SetProperty Length", (self.set_property)(h, length.as_ptr(), RSA_BITS.to_le_bytes().as_ptr(), 4, 0))?;
+                    let usage = wide("Key Usage");
+                    status("SetProperty Key Usage", (self.set_property)(h, usage.as_ptr(), ALLOW_SIGNING.to_le_bytes().as_ptr(), 4, 0))?;
+                    status("FinalizeKey", (self.finalize)(h, 0))?;
+                }
+                Ok(h)
+            }
+
+            /// The salt from a key: blake3 of its PKCS#1 v1.5 signature over blake3(LABEL).
+            fn salt_of(&self, key: Handle) -> io::Result<[u8; 32]> {
+                let digest = blake3::hash(LABEL);
+                let alg = wide("SHA256");
+                let padding = Pkcs1PaddingInfo { alg_id: alg.as_ptr() };
+                let mut len: u32 = 0;
+                // SAFETY: a null signature buffer with length 0 asks for the size, as documented; the second call hands a buffer of that size.
+                unsafe {
+                    status("SignHash (size)", (self.sign)(key, &padding, digest.as_bytes().as_ptr(), 32, core::ptr::null_mut(), 0, &mut len, BCRYPT_PAD_PKCS1))?;
+                    let mut sig = vec![0u8; len as usize];
+                    let mut written: u32 = 0;
+                    status("SignHash", (self.sign)(key, &padding, digest.as_bytes().as_ptr(), 32, sig.as_mut_ptr(), len, &mut written, BCRYPT_PAD_PKCS1))?;
+                    sig.truncate(written as usize);
+                    Ok(*blake3::hash(&sig).as_bytes())
+                }
+            }
+
+            fn free(&self, h: Handle) {
+                // SAFETY: a handle this module obtained and has not freed.
+                unsafe {
+                    (self.free)(h);
+                }
+            }
+        }
+
+        /// The salt for `key_name`: the key opened, or made when this user has none, then asked once.
+        pub(super) fn pcp_salt(key_name: &str) -> io::Result<[u8; 32]> {
+            let n = Ncrypt::load()?;
+            let provider = n.provider()?;
+            let result = (|| {
+                let key = match n.open(provider, key_name)? {
+                    Some(k) => k,
+                    None => n.create(provider, key_name)?,
+                };
+                let salt = n.salt_of(key);
+                n.free(key);
+                salt
+            })();
+            n.free(provider);
+            result
+        }
+
+        /// The key deleted; a user with none is already there.
+        pub(super) fn pcp_salt_destroy(key_name: &str) -> io::Result<()> {
+            let n = Ncrypt::load()?;
+            let provider = n.provider()?;
+            let result = match n.open(provider, key_name) {
+                // DeleteKey frees the handle too.
+                // SAFETY: a key handle this module opened.
+                Ok(Some(key)) => status("DeleteKey", unsafe { (n.delete)(key, 0) }),
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            };
+            n.free(provider);
+            result
+        }
+
+        /// THE PCP PROBE (2026-12-02): may this user keep a destroyable salt as a Platform Crypto Provider key? Make the probe key, ask it twice (the same answer both times, or the salt is no salt), delete it, ask again (no key), and report each step. The real salt's key is never touched.
+        pub fn pcp_probe() -> String {
+            let mut out = String::new();
+            let mut say = |line: String| {
+                out.push_str(&line);
+                out.push('\n');
+            };
+            let n = match Ncrypt::load() {
+                Ok(n) => n,
+                Err(e) => {
+                    say(format!("{e}"));
+                    return out;
+                }
+            };
+            say("ncrypt.dll loads with its CNG entry points".to_string());
+            let provider = match n.provider() {
+                Ok(p) => p,
+                Err(e) => {
+                    say(format!("{e}"));
+                    say("verdict: the Platform Crypto Provider is not open to this process".to_string());
+                    return out;
+                }
+            };
+            say("the Platform Crypto Provider opens".to_string());
+            if let Err(e) = pcp_salt_destroy(PROBE_KEY) {
+                say(format!("delete of a leftover probe key: {e}"));
+            }
+            let t = std::time::Instant::now();
+            let first = pcp_salt(PROBE_KEY);
+            match &first {
+                Ok(_) => say(format!("probe key made in the chip and asked: ok ({} ms)", t.elapsed().as_millis())),
+                Err(e) => {
+                    say(format!("probe key: {e}"));
+                    say("verdict: this user cannot make a TPM-backed key; the salt on this machine stays in the vault's device scope".to_string());
+                    n.free(provider);
+                    return out;
+                }
+            }
+            let t = std::time::Instant::now();
+            match (pcp_salt(PROBE_KEY), first) {
+                (Ok(second), Ok(first)) if second == first => say(format!("asked again: the same 32 bytes ({} ms), deterministic as required", t.elapsed().as_millis())),
+                (Ok(_), Ok(_)) => say("asked again: DIFFERENT bytes — the signature is not deterministic, this cannot be a salt".to_string()),
+                (Err(e), _) => say(format!("asked again: {e}")),
+                _ => {}
+            }
+            match pcp_salt_destroy(PROBE_KEY) {
+                Ok(()) => say("probe key deleted".to_string()),
+                Err(e) => say(format!("probe key delete: {e}")),
+            }
+            match n.open(provider, PROBE_KEY) {
+                Ok(None) => say("opened after delete: no such key (expected: destroyed)".to_string()),
+                Ok(Some(k)) => {
+                    n.free(k);
+                    say("opened after delete: the key is STILL there (unexpected)".to_string());
+                }
+                Err(e) => say(format!("opened after delete: {e}")),
+            }
+            n.free(provider);
+            say("verdict: a Platform Crypto Provider key holds a destroyable salt for this user on this machine".to_string());
+            out
+        }
+    }
 
     /// The TPM 2.0 plate on Linux (docs/oracle-hardening.md): the endorsement key's public half, derived by the chip from its endorsement seed every time it is asked, so nothing is stored anywhere; hashed into 32 bytes.
     /// It survives an OS reinstall and a TPM clear, and only a firmware TPM reset or a logic board swap changes it. It is reported, not answered: a plate, not a proof.
@@ -1700,6 +1990,25 @@ pub mod device {
 
         pub fn tpm_nv_undefine(index: u32) -> io::Result<()> {
             Chip::open()?.transact(&nv_undefine_command(index)).map(|_| ())
+        }
+
+        /// Where the vault salt lives on Linux: an owner-defined index of 32 bytes, minted from the chip's own randomness, destroyed by `TPM2_NV_UndefineSpace` ([`super::chip_salt_destroy`]).
+        pub const NV_SALT_INDEX: u32 = 0x0150_0B5A;
+
+        /// The salt as the chip holds it; a chip that holds none has it minted (defined, filled from GetRandom) and read back, so two asks agree.
+        // Linux's salt alone: Windows blocks NV_DefineSpace to a user process and takes the Platform Crypto Provider path, so this is unused there.
+        #[allow(dead_code)]
+        pub fn nv_salt() -> io::Result<[u8; 32]> {
+            let as_salt = |b: Vec<u8>| -> io::Result<[u8; 32]> {
+                <[u8; 32]>::try_from(b.as_slice()).map_err(|_| io::Error::other("tpm: the salt index holds other than 32 bytes"))
+            };
+            if let Ok(b) = tpm_nv_read(NV_SALT_INDEX, 32) {
+                return as_salt(b);
+            }
+            tpm_nv_define(NV_SALT_INDEX, 32)?;
+            let fresh = tpm_random(32)?;
+            tpm_nv_write(NV_SALT_INDEX, &fresh)?;
+            as_salt(tpm_nv_read(NV_SALT_INDEX, 32)?)
         }
 
         /// THE NV PROBE (2026-12-02): may a user process keep a destroyable salt in this chip's NV storage under the storage hierarchy's empty authorization? Define 32 bytes at [`NV_PROBE_INDEX`], write 32 chip-random bytes, read them back, undefine, and report each step with the chip's response code; a leftover index from an earlier run is undefined first. Nothing stays in the chip after it.
