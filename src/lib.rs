@@ -224,6 +224,23 @@ pub fn session() -> Option<SessionIdentity> {
                 }
             }
         }
+        // WINDOWS RAW SESSION, MIGRATION-EXPIRES: 2027-02-01: the raw 96 bytes a build before 2026-12-03 left under %TEMP% are read ONCE, sealed into the capsule under this boot's secret, and deleted, so the update costs nobody a re-attest; from the date a raw file is ignored like any other stale store.
+        #[cfg(target_os = "windows")]
+        if let Some(raw_path) = session_dir(false).map(|d| d.join(SESSION_FILE)) {
+            if let Ok(bytes) = read_private(&raw_path) {
+                if bytes.len() == 96 {
+                    let mut s = SessionIdentity::default();
+                    s.identity_seed.copy_from_slice(&bytes[0..32]);
+                    s.vault_seed.copy_from_slice(&bytes[32..64]);
+                    s.handle_proof.copy_from_slice(&bytes[64..96]);
+                    if set_session(&s).is_ok() {
+                        let _ = std::fs::remove_file(&raw_path);
+                        *LAST_MISS.lock().unwrap() = None;
+                        return Some(s);
+                    }
+                }
+            }
+        }
         *LAST_MISS.lock().unwrap() = Some(diagnose_miss(present.as_deref()));
         // A capsule miss is FINAL on every capsule platform (Android's session dirs, macOS's Application Support): falling to the tmp path would resurrect exactly the store the capsule design retired. The macOS one-time upgrade read of the old tmp file is gone (Nick 2026-10-17, "Ditch the old!") — a Mac still on it re-attests once. Test-pinned.
         return None;
@@ -299,6 +316,12 @@ pub fn clear_session() {
         for p in paths {
             let _ = std::fs::remove_file(p.with_file_name(BOOT_TAG_FILE));
             let _ = std::fs::remove_file(p);
+        }
+        // A raw session a build before 2026-12-03 left under %TEMP% goes with it (Windows; the same pin as its read in `session()`).
+        if cfg!(target_os = "windows") {
+            if let Some(p) = session_dir(false).map(|d| d.join(SESSION_FILE)) {
+                let _ = std::fs::remove_file(p);
+            }
         }
         return;
     }
@@ -569,7 +592,15 @@ fn session_capsule_paths() -> Option<Vec<std::path::PathBuf>> {
             .join("Library/Application Support/tohu")
             .join(CAPSULE_FILE)]);
     }
-    #[cfg(not(target_os = "macos"))]
+    // Windows: the sealed capsule under the user's local app data (the macOS cure, by Windows' name for that place); the raw session a build before 2026-12-03 left under %TEMP% is read once by `session()` and re-sealed into it.
+    #[cfg(target_os = "windows")]
+    {
+        let local = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())?;
+        return Some(vec![local.join("tohu").join(CAPSULE_FILE)]);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     None
 }
 
@@ -657,12 +688,73 @@ fn private_dir(dir: &std::path::Path, create: bool) -> std::io::Result<()> {
     }
 }
 
-/// The per-boot secret: the override if one was set, else the trimmed `/proc/sys/kernel/random/boot_id` UUID string bytes (fed straight into the derivation — it is a KDF input, no hex-parse needed).
-/// `None` only when neither source is available (non-Linux, or a blocked `/proc` with no override set).
+/// THE WINDOWS BOOT SECRET (owner 2026-12-03, photon docs/one-identity.md "Decisions": the session dies when the kernel dies, and only then): 32 random bytes in a VOLATILE registry key under HKEY_CURRENT_USER, which Windows keeps in memory and never writes to the hive, so it is gone with the kernel (Restart, power loss, a crash, a true shutdown) and kept thru sleep, hibernate and a Fast Startup shutdown, exactly like the Linux boot_id and the macOS boot session UUID.
+/// Windows had no boot secret until 2026-12-03: `session()` fell to the raw 96 bytes under %TEMP%, which nothing clears at reboot, so a Windows device attested itself after a reboot with the unattended toggle off (Brittany's log).
+/// The first process after a boot mints the bytes; every later one reads them (a read after the write, so two processes racing the first launch both end on what the key holds). advapi32 is bound directly: it is in every process already.
+#[cfg(all(feature = "std", target_os = "windows"))]
+mod winboot {
+    type Hkey = isize;
+    const HKEY_CURRENT_USER: Hkey = 0x8000_0001u32 as i32 as isize;
+    const REG_OPTION_VOLATILE: u32 = 1;
+    const KEY_READ_WRITE: u32 = 0x2_0019 | 0x2_0006;
+    const REG_BINARY: u32 = 3;
+    const ERROR_SUCCESS: i32 = 0;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegCreateKeyExW(key: Hkey, sub_key: *const u16, reserved: u32, class: *const u16, options: u32, sam: u32, security: *const core::ffi::c_void, result: *mut Hkey, disposition: *mut u32) -> i32;
+        fn RegQueryValueExW(key: Hkey, name: *const u16, reserved: *const u32, kind: *mut u32, data: *mut u8, len: *mut u32) -> i32;
+        fn RegSetValueExW(key: Hkey, name: *const u16, reserved: u32, kind: u32, data: *const u8, len: u32) -> i32;
+        fn RegCloseKey(key: Hkey) -> i32;
+    }
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(core::iter::once(0)).collect()
+    }
+    /// The 32 bytes of this boot, minted here when the key holds none; once per process.
+    pub fn boot_secret() -> Option<[u8; 32]> {
+        static SEEN: std::sync::OnceLock<Option<[u8; 32]>> = std::sync::OnceLock::new();
+        *SEEN.get_or_init(|| {
+            let path = wide("Software\\tohu\\boot");
+            let name = wide("secret");
+            let mut key: Hkey = 0;
+            let mut disposition: u32 = 0;
+            // SAFETY: every pointer is to a live local or a NUL-terminated buffer this function owns; advapi32 writes only thru the out-pointers it is given.
+            let rc = unsafe { RegCreateKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, core::ptr::null(), REG_OPTION_VOLATILE, KEY_READ_WRITE, core::ptr::null(), &mut key, &mut disposition) };
+            if rc != ERROR_SUCCESS {
+                return None;
+            }
+            let read = |key: Hkey| -> Option<[u8; 32]> {
+                let mut kind: u32 = 0;
+                let mut buf = [0u8; 32];
+                let mut len: u32 = buf.len() as u32;
+                // SAFETY: `buf` is 32 bytes and `len` says so; a longer value answers ERROR_MORE_DATA and writes nothing past it.
+                let rc = unsafe { RegQueryValueExW(key, name.as_ptr(), core::ptr::null(), &mut kind, buf.as_mut_ptr(), &mut len) };
+                (rc == ERROR_SUCCESS && kind == REG_BINARY && len == 32).then_some(buf)
+            };
+            let found = read(key).or_else(|| {
+                let mut fresh = [0u8; 32];
+                rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut fresh);
+                // SAFETY: `fresh` is 32 bytes and the length passed is 32.
+                let rc = unsafe { RegSetValueExW(key, name.as_ptr(), 0, REG_BINARY, fresh.as_ptr(), fresh.len() as u32) };
+                // What the key holds after the write, not the bytes minted here: a second first-launch racing this one ends on the same secret.
+                (rc == ERROR_SUCCESS).then(|| read(key)).flatten()
+            });
+            // SAFETY: the handle came from RegCreateKeyExW above and is closed once.
+            unsafe { RegCloseKey(key) };
+            found
+        })
+    }
+}
+
+/// The per-boot secret: the override if one was set, else the trimmed `/proc/sys/kernel/random/boot_id` UUID string bytes (fed straight into the derivation — it is a KDF input, no hex-parse needed); on macOS the boot session UUID, on Windows the volatile registry key ([`winboot`]).
+/// `None` only when no source is available (a blocked `/proc` with no override set, a registry that refuses).
 #[cfg(feature = "std")]
 fn boot_secret() -> Option<Vec<u8>> {
     if let Some(o) = BOOT_SECRET_OVERRIDE.lock().unwrap().clone() {
         return Some(o);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return winboot::boot_secret().map(|s| s.to_vec());
     }
     // macOS has no /proc; kern.bootsessionuuid is the same fact by another name — fresh every boot, stable within one.
     #[cfg(target_os = "macos")]
@@ -677,7 +769,7 @@ fn boot_secret() -> Option<Vec<u8>> {
         }
         return Some(s.into_bytes());
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let raw = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
         let trimmed = raw.trim();

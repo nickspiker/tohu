@@ -117,7 +117,7 @@ let health = tohu::decode_health(&tohu::pipe(&tohu::HEALTH_CHALLENGE)?);
 tohu is the software stand-in for PIPE's silicon identity, so it speaks the same vocabulary (full cross-stack glossary: `GLOSSARY.md` in the ferros repo).
 
 - ***ira*** — the permanent device identity. In hardware the *ira* is begotten by the *whakaira* ceremony and burned write-once; here `device_secret` (`BLAKE3(machine_fingerprint())`) is its software stand-in — the same 32 bytes feed the same downstream derivation.
-- ***wairua*** — the per-session secret. PIPE draws it from fresh entropy into a volatile register; tohu has none of its own yet (the handle session store is a separate, documented RAM exception).
+- ***wairua*** — the per-session secret. PIPE draws it from fresh entropy into a volatile register; tohu's stand-in is the per-boot key the session capsule seals under, derived from the kernel's boot id (Linux, and Android thru the platform), the boot session UUID (macOS) or a volatile registry key minted at the first launch after a boot (Windows, 2026-12-03): gone when the kernel goes, kept thru sleep and hibernate.
 - ***whakaira*** — the owner-initiated genesis ceremony that begets the *ira* (PIPE only; tohu derives `device_secret` from the platform oracle instead).
 - **`pipe`** — the bitwise 256-in / 256-out interface mirroring the PIPE wire: the all-zeros `HEALTH_CHALLENGE` returns a `HealthState`, any other challenge attests.
 - **`ChipState`** — chip vitality on PIPE's two-bit scale: KORE (`00`, void) · WHARA (`01`, min quorum) · HARA (`10`, single-fault) · ORA (`11`, operational). NGARO (silent failure) is inferred from no response. Software emulation reports ORA with `hardware: false`.
