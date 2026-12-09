@@ -1,6 +1,6 @@
 [package]
 name = "tohu"
-version = "0.0.3"
+version = "0.0.4"
 edition = "2021"
 description = "Device identity for the TOKEN/FGTW app stack: per-platform device oracle + frozen v0 key derivation (handle → seed → vault path/key). The sign drawn from the formless."
 license = "MIT OR Apache-2.0"
@@ -16,7 +16,7 @@ base64 = { version = "0.22", default-features = false, features = ["alloc"] }
 vsf = { version = "0.11", path = "../vsf", default-features = false, features = ["text-encode"] }
 
 # ihi::spaghettify (fast, ms) is the wairua derivation for the boot-locked session capsule. Crypto-only deps (blake3/sha2/sha3), no network — keeps tohu's audit claim. ihi does not depend on tohu, so this is acyclic (kete → tohu, so tohu must never depend on kete; the capsule's AEAD is chacha20poly1305 direct, not kete).
-ihi = { version = "0.0.48", path = "../ihi", default-features = false }
+ihi = { version = "0.0.49", path = "../ihi", default-features = false }
 # Session-capsule AEAD (ChaCha20-Poly1305, same as kete) + the nonce RNG. The capsule path is std, so both sit behind the `std` feature and no_std builds stay clean.
 chacha20poly1305 = { version = "0.11.0-rc.2", optional = true }
 rand = { version = "0.8", optional = true }
