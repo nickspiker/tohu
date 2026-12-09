@@ -257,13 +257,14 @@ pub fn session() -> Option<SessionIdentity> {
     Some(s)
 }
 
-/// Remember the session identity (RAM, `0600` on unix, gone at logout). Overwrites any prior value. Writes the three roots as 96 raw bytes — no handle string.
+/// Remember the session identity. Overwrites any prior value. No handle string is written, only the three roots (96 bytes).
+/// Linux: the raw bytes in the runtime dir (RAM, `0600`, gone at logout). Android (the dirs from [`set_session_dir`]), macOS and Windows: the boot-locked capsule ([`seal_session`], [`SealMode::Local`]), which the next boot cannot open.
 #[cfg(feature = "std")]
 pub fn set_session(s: &SessionIdentity) -> std::io::Result<()> {
     set_session_sealed(s, None)
 }
 
-/// [`set_session`] with the Android capsule sealed under `device_secret` instead of this process's own: a device moving onto a new root (photon root_conversion) seals the live session for the root it starts again on, so nobody types the handle for a key move (Nick 2026-11-08). The desktop's raw registers are not sealed, so there it is [`set_session`].
+/// [`set_session`] with the Android capsule sealed under `device_secret` instead of this process's own: a device moving onto a new root (photon root_conversion) seals the live session for the root it starts again on, so nobody types the handle for a key move (Nick 2026-11-08). Where the session is the raw file (Linux), nothing is sealed, so there it is [`set_session`].
 #[cfg(feature = "std")]
 pub fn set_session_under(s: &SessionIdentity, device_secret: &[u8; 32]) -> std::io::Result<()> {
     set_session_sealed(s, Some(device_secret))
@@ -814,7 +815,7 @@ fn wairua_boot_only(boot: &[u8]) -> Option<[u8; 32]> {
 }
 
 /// Seal the 96-byte session roots (`identity_seed ‖ vault_seed ‖ handle_proof`, proof included so a same-boot resume skips the ~1s recompute) into a boot-locked capsule.
-/// Layout: `MAGIC(8) ‖ mode(1) ‖ [device_secret MAC(32) if Shared] ‖ nonce(12) ‖ ct+tag`.
+/// Layout: `MAGIC(8) ‖ mode(1) ‖ [device_secret MAC(32) if Shared] ‖ nonce(24) ‖ ct+tag`.
 /// `None` if the *wairua* (or, for `Shared`, `device_secret`) is unavailable.
 #[cfg(feature = "std")]
 pub fn seal_session(s: &SessionIdentity, mode: SealMode) -> Option<Vec<u8>> {
@@ -1199,7 +1200,7 @@ fn base64url_encode(bytes: &[u8]) -> String {
 
 /// The per-platform device oracle and `device_secret` (std only). The source of the device fact is the only thing that varies by platform — and the only thing PIPE later replaces; the derivation above is identical everywhere.
 ///
-/// Nothing here opens a socket. Desktop reads a file / firmware fact; Android reads the Widevine device ID from the TEE over JNI, with no DRM session and so no provisioning round trip. Both local. The crate's deps (blake3, unicode-normalization, base64, and jni on Android only) contain nothing that can reach the network, so "tohu cannot exfiltrate your identity" is verifiable from the dependency list, not asserted.
+/// Nothing here opens a socket. Desktop reads a file / firmware fact; Android reads the Widevine device ID from the TEE over JNI, with no DRM session and so no provisioning round trip. Both local. The crate's deps (blake3, base64, vsf, ihi, chacha20poly1305 and rand for the session capsule, libc on unix, and jni on Android only) contain nothing that can reach the network, so "tohu cannot exfiltrate your identity" is verifiable from the dependency list, not asserted.
 ///
 /// UNIQUENESS — `device_secret` carries the oracle's entropy. The Widevine device ID is 256-bit; the legacy `ANDROID_ID` was 64-bit, so an accidental two-device collision there is birthday-bound at ~5 billion installs — past every Android device on Earth. And the provided derivations ([`vault_path_name`] / [`vault_anchor_key`]) fold `handle_seed` in regardless, so identities separate by handle even then. Not a concern at realistic scale; the collision-free root is hardware (PIPE).
 #[cfg(feature = "std")]
@@ -1218,9 +1219,9 @@ pub mod device {
     }
 
     /// This hardware's PLATE: a stable public name that survives a wipe where the key does not, and from which the key cannot be computed (docs/oracle-hardening.md).
-    /// Android: `BLAKE3(Widevine id ‖ signing certificate)`; Linux: `BLAKE3` of the TPM endorsement key, when the user may open the chip.
+    /// Android: `BLAKE3(Widevine id ‖ signing certificate)`; Linux and Windows: `BLAKE3` of the TPM endorsement key, when the user may open the chip.
     /// Every other platform answers `None`: there the only stable fact is the root itself, and publishing its hash would publish the device secret.
-    /// Read fresh each call and never stored; the Linux read asks the chip, which takes up to a second, so callers run it off the UI thread.
+    /// Read fresh each call and never stored; the Linux and Windows read asks the chip, which takes up to a second, so callers run it off the UI thread.
     pub fn plate() -> Option<[u8; 32]> {
         plate_with_source().0
     }
@@ -1270,7 +1271,7 @@ pub mod device {
     }
 
     /// The raw platform device fact (hashed into [`device_secret`]):
-    /// Linux `/etc/machine-id` · Windows registry `MachineGuid` (on both, the papers instead once [`desktop_select_root`] names them) · macOS `IOPlatformUUID` (firmware, survives reinstall) · Android Widevine `deviceUniqueId` ‖ APK signing certificate via JNI (needs [`android_init`] and [`android_select_root`]; legacy `ANDROID_ID` under the conversion pin until v168) · other: `/etc/hostid` then `/etc/hostname`.
+    /// Linux `/etc/machine-id` · Windows registry `MachineGuid` (on both, the papers instead once [`desktop_select_root`] names them) · macOS `IOPlatformUUID` (firmware, survives reinstall) · Android Widevine `deviceUniqueId` ‖ APK signing certificate via JNI (needs [`android_init`] and [`android_select_root`]; legacy `ANDROID_ID` under the conversion pin, MIGRATION-EXPIRES: 2027-02-01) · other: `/etc/hostid` then `/etc/hostname`.
     #[cfg(target_os = "linux")]
     pub fn machine_identity() -> io::Result<Vec<u8>> {
         std::fs::read("/etc/machine-id")
@@ -2329,7 +2330,7 @@ pub mod device {
     }
 
     /// Android: the root the app selected with [`android_select_root`], read fresh each call.
-    /// Widevine's device ID ‖ the APK signing certificate ‖ `ANDROID_ID` is the key root (Nick 2026-11-02); the first two name the phone for good ([`android_plate`]), the third keeps the key secret from other apps and rotates it on a wipe.
+    /// Widevine's device ID ‖ the APK signing certificate ‖ `ANDROID_ID` is the key root (Nick 2026-11-02); the first two name the device for good ([`android_plate`]), the third keeps the key secret from other apps and rotates it on a wipe.
     /// ANDROID ROOT CONVERSION PIN, MIGRATION-EXPIRES: 2027-02-01: a vault founded under the `ANDROID_ID` root keeps that root until converted, so the legacy source stays selectable for thirty versions after v138.
     #[cfg(target_os = "android")]
     pub fn machine_fingerprint() -> io::Result<Vec<u8>> {
@@ -2343,7 +2344,7 @@ pub mod device {
     #[cfg(target_os = "android")]
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum AndroidRoot {
-        /// Widevine `deviceUniqueId` ‖ APK signing certificate ‖ `ANDROID_ID`: the plate part names the phone thru a wipe, the `ANDROID_ID` part keeps the key per signer and rotates it on a wipe.
+        /// Widevine `deviceUniqueId` ‖ APK signing certificate ‖ `ANDROID_ID`: the plate part names the device thru a wipe, the `ANDROID_ID` part keeps the key per signer and rotates it on a wipe.
         Widevine,
         /// `Settings.Secure.ANDROID_ID`: the root every Android vault was founded under before v139. Conversion pin, MIGRATION-EXPIRES: 2027-02-01.
         LegacyAndroidId,
@@ -2391,7 +2392,7 @@ pub mod device {
         }
 
         /// The Widevine root, the KEY: `deviceUniqueId` ‖ the APK signing certificate's DER ‖ `ANDROID_ID`.
-        /// The Widevine ID is readable by every app on the phone (tested 2026-11-02), so on its own any app could compute this app's device secret; `ANDROID_ID` is scoped per signing key, so folding it in keeps the key secret from other apps. It also rotates on a factory wipe, so the key does too, and the owner pairs the wiped phone again as before.
+        /// The Widevine ID is readable by every app on the device (tested 2026-11-02), so on its own any app could compute this app's device secret; `ANDROID_ID` is scoped per signing key, so folding it in keeps the key secret from other apps. It also rotates on a factory wipe, so the key does too, and the owner pairs the wiped phone again as before.
         /// The device itself is named by [`android_plate`], which has no `ANDROID_ID` in it and survives the wipe: the car keeps its plate, the key stays in the owner's pocket (Nick 2026-11-02).
         /// The error is an error: a transient CDM failure must never flip a device onto a different root, so nothing here falls back.
         pub fn widevine_root() -> io::Result<Vec<u8>> {
@@ -2406,8 +2407,8 @@ pub mod device {
             Ok((widevine_id()?.device_unique_id, signing_cert()?, android_id()?))
         }
 
-        /// The PLATE: `BLAKE3(deviceUniqueId ‖ signing certificate)`, the stable public name of this phone for this app family. It survives a factory wipe and an OS reinstall; only a logic board swap changes it.
-        /// Published beside the device key so a fleet or the phonebook can recognise a wiped phone that comes back under a new key, and refuse a plate reported stolen. A reported value, like every root until PIPE.
+        /// The PLATE: `BLAKE3(deviceUniqueId ‖ signing certificate)`, the stable public name of this device for this app family. It survives a factory wipe and an OS reinstall; only a logic board swap changes it.
+        /// Published beside the device key so a fleet or the phonebook can recognise a wiped device that comes back under a new key, and refuse a plate reported stolen. A reported value, like every root until PIPE.
         pub fn android_plate() -> io::Result<[u8; 32]> {
             let (id, cert, _) = widevine_root_parts()?;
             Ok(*blake3::hash(&[id, cert].concat()).as_bytes())
