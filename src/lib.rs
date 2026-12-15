@@ -1231,7 +1231,7 @@ pub mod device {
     pub enum PlateSource {
         /// No plate; the root is a file any local code can read (`machine-id`, `MachineGuid`, `hostid`).
         File,
-        /// No plate; the root is a firmware fact any local code can read (`IOPlatformUUID`).
+        /// A firmware fact any local code can read (`IOPlatformUUID`): the root, and since 2026-12-15 the plate too, hashed from it under a context of its own ([`plate_with_source`]).
         Firmware,
         /// The Widevine plate with a per-signer key.
         Widevine,
@@ -1252,9 +1252,11 @@ pub mod device {
                 Err(_) => (None, PlateSource::File),
             }
         }
+        // A Mac's hardware UUID is set at the factory and outlives a reinstall and an erase, so it names the hardware as a plate does (the owner, 2026-12-14: "macs do have an actual plate"; photon docs/identity-anchor.md). Any local code can read it and a virtual machine has one of its own, which is why its source stays Firmware: a statement, priced low, never a proof.
+        // Hashed under a context of its own, so the plate published in a fleet chain is not the UUID and gives nothing toward the device secret, which is hashed from the same UUID another way.
         #[cfg(target_os = "macos")]
         {
-            (None, PlateSource::Firmware)
+            (machine_fingerprint().ok().filter(|u| !u.is_empty()).map(|u| blake3::derive_key("tohu 2026-12-15 mac plate from the hardware UUID v0", &u)), PlateSource::Firmware)
         }
         #[cfg(target_os = "windows")]
         {
