@@ -1334,7 +1334,7 @@ pub mod device {
     /// KEPT TWICE (owner, 2026-12-22): everything else a device holds is redundant, so the salt is too. Linux holds the same 32 bytes in a second index ([`tpm::NV_SALT_INDEX_SECOND`]); Windows makes a second key, and each key unlocks the salt thru a 32-byte wrap (the salt XOR that key's secret) the caller keeps.
     /// The caller keeps a [`SaltKept`] beside its vault: the salt's mark, which tells a good copy from a damaged one, and the two wraps. A copy found lost or damaged is made again from the other in the same ask.
     /// A chip clear takes both copies: they share the chip, and the redundancy is against one slot's damage, not against the chip's loss.
-    #[cfg(any(target_os = "linux", target_os = "windows", test))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android", test))]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct SaltKept {
         /// The salt's mark ([`chip_salt_mark`]).
@@ -1344,7 +1344,7 @@ pub mod device {
     }
 
     /// What one ask of the chip gave: the salt, what the caller now keeps, which copies gave the salt before any mending, which were made again, and why a mend failed.
-    #[cfg(any(target_os = "linux", target_os = "windows", test))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android", test))]
     #[derive(Debug)]
     pub struct ChipSalt {
         pub salt: [u8; 32],
@@ -1355,12 +1355,12 @@ pub mod device {
     }
 
     /// A salt's mark: a one-way hash under a context of its own, so the mark at rest gives nothing of the salt.
-    #[cfg(any(target_os = "linux", target_os = "windows", test))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android", test))]
     pub fn chip_salt_mark(salt: &[u8; 32]) -> [u8; 32] {
         blake3::derive_key("tohu vault salt mark v0", salt)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows", test))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android", test))]
     fn xor32(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
         core::array::from_fn(|i| a[i] ^ b[i])
     }
@@ -1369,7 +1369,7 @@ pub mod device {
     /// `held(copy)` is the copy's secret as it stands (None when lost), `mend(copy, salt)` makes that copy give `salt` again and answers its wrap, `mint()` makes the first copy on a device that never had a salt.
     /// `bare` says a copy's secret IS the salt (Linux), so the second copy stands in when no record is kept; on Windows a key without its wrap gives nothing.
     /// With a record, a salt is only ever one whose mark matches: where neither copy gives it the ask is refused and NOTHING is minted, since a fresh salt opens nothing and its vault's loaders would write empty lists over the sealed ones.
-    #[cfg(any(target_os = "linux", target_os = "windows", test))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android", test))]
     fn settle_salt(kept: Option<&SaltKept>, bare: bool, held: &mut dyn FnMut(usize) -> Option<[u8; 32]>, mend: &mut dyn FnMut(usize, &[u8; 32]) -> io::Result<[u8; 32]>, mint: &mut dyn FnMut() -> io::Result<[u8; 32]>) -> io::Result<ChipSalt> {
         let secrets = [held(0), held(1)];
         let (salt, mut wraps, good) = match kept {
@@ -1435,6 +1435,22 @@ pub mod device {
     pub fn chip_salt_destroy() -> io::Result<()> {
         let second = pcp::pcp_salt_destroy(pcp::SALT_KEY_SECOND);
         pcp::pcp_salt_destroy(pcp::SALT_KEY)?;
+        second
+    }
+
+    /// Android: two keys in the Android Keystore (StrongBox where the device has one, else the TEE), each an HMAC-SHA256 key that never leaves the chip; a key's secret is the hash of its HMAC over a fixed label, and each unlocks the salt thru the wrap the caller keeps, as on Windows.
+    /// The keys are the app's: an uninstall or a clear of its data deletes them with the vault they open.
+    #[cfg(target_os = "android")]
+    pub fn chip_salt_kept(kept: Option<&SaltKept>) -> io::Result<ChipSalt> {
+        const KEYS: [&str; 2] = [android::SALT_KEY, android::SALT_KEY_SECOND];
+        settle_salt(kept, false, &mut |copy| android::keystore_salt_held(KEYS[copy]), &mut |copy, salt| android::keystore_salt(KEYS[copy]).map(|secret| xor32(salt, &secret)), &mut || android::keystore_salt(android::SALT_KEY))
+    }
+
+    /// Destroy the chip-held salt: both keys deleted from the Android Keystore. Every value sealed with it is unreadable from here on.
+    #[cfg(target_os = "android")]
+    pub fn chip_salt_destroy() -> io::Result<()> {
+        let second = android::keystore_salt_destroy(android::SALT_KEY_SECOND);
+        android::keystore_salt_destroy(android::SALT_KEY)?;
         second
     }
 
@@ -2827,6 +2843,117 @@ pub mod device {
                 )
             })?;
             vm.attach_current_thread().map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))
+        }
+
+        /// The salt key's alias in the app's Android Keystore; versioned like every context in the crate.
+        pub(super) const SALT_KEY: &str = "tohu.vault-salt.v0";
+        /// The second copy's key ([`super::chip_salt_kept`]).
+        pub(super) const SALT_KEY_SECOND: &str = "tohu.vault-salt.second.v0";
+        /// What a salt key MACs: a fixed label, so the same secret comes back while the key exists and none after it is deleted.
+        const SALT_LABEL: &[u8] = b"tohu.vault-salt.v0:label";
+        /// `KeyProperties.PURPOSE_SIGN`: the purpose an HMAC key is made for.
+        const PURPOSE_SIGN: i32 = 4;
+
+        /// `KeyStore.getInstance("AndroidKeyStore")`, loaded.
+        fn keystore<'a>(env: &mut JNIEnv<'a>) -> io::Result<JObject<'a>> {
+            let kind = env.new_string("AndroidKeyStore").map_err(|e| jerr(env, e))?;
+            let ks = env
+                .call_static_method("java/security/KeyStore", "getInstance", "(Ljava/lang/String;)Ljava/security/KeyStore;", &[JValue::Object(&kind)])
+                .and_then(|v| v.l())
+                .map_err(|e| jerr(env, e))?;
+            env.call_method(&ks, "load", "(Ljava/security/KeyStore$LoadStoreParameter;)V", &[JValue::Object(&JObject::null())]).map_err(|e| jerr(env, e))?;
+            Ok(ks)
+        }
+
+        /// The key `alias` holds, or a null object when the keystore has none of that name.
+        fn keystore_key<'a>(env: &mut JNIEnv<'a>, alias: &str) -> io::Result<JObject<'a>> {
+            let ks = keystore(env)?;
+            let name = env.new_string(alias).map_err(|e| jerr(env, e))?;
+            env.call_method(&ks, "getKey", "(Ljava/lang/String;[C)Ljava/security/Key;", &[JValue::Object(&name), JValue::Object(&JObject::null())]).and_then(|v| v.l()).map_err(|e| jerr(env, e))
+        }
+
+        /// The secret a salt key gives: the hash of its HMAC-SHA256 over the fixed label, computed in the chip.
+        fn keystore_secret(env: &mut JNIEnv, key: &JObject) -> io::Result<[u8; 32]> {
+            let alg = env.new_string("HmacSHA256").map_err(|e| jerr(env, e))?;
+            let mac = env
+                .call_static_method("javax/crypto/Mac", "getInstance", "(Ljava/lang/String;)Ljavax/crypto/Mac;", &[JValue::Object(&alg)])
+                .and_then(|v| v.l())
+                .map_err(|e| jerr(env, e))?;
+            env.call_method(&mac, "init", "(Ljava/security/Key;)V", &[JValue::Object(key)]).map_err(|e| jerr(env, e))?;
+            let label = env.byte_array_from_slice(SALT_LABEL).map_err(|e| jerr(env, e))?;
+            let out = env.call_method(&mac, "doFinal", "([B)[B", &[JValue::Object(&label)]).and_then(|v| v.l()).map_err(|e| jerr(env, e))?;
+            let tag = env.convert_byte_array(JByteArray::from(out)).map_err(|e| jerr(env, e))?;
+            Ok(blake3::derive_key("tohu vault salt android keystore v0", &tag))
+        }
+
+        /// Make the HMAC key `alias` in the Android Keystore, in StrongBox when `strongbox`.
+        fn keystore_make(env: &mut JNIEnv, alias: &str, strongbox: bool) -> io::Result<()> {
+            let name = env.new_string(alias).map_err(|e| jerr(env, e))?;
+            let builder = env
+                .new_object("android/security/keystore/KeyGenParameterSpec$Builder", "(Ljava/lang/String;I)V", &[JValue::Object(&name), JValue::Int(PURPOSE_SIGN)])
+                .map_err(|e| jerr(env, e))?;
+            if strongbox {
+                env.call_method(&builder, "setIsStrongBoxBacked", "(Z)Landroid/security/keystore/KeyGenParameterSpec$Builder;", &[JValue::Bool(1)]).map_err(|e| jerr(env, e))?;
+            }
+            let spec = env.call_method(&builder, "build", "()Landroid/security/keystore/KeyGenParameterSpec;", &[]).and_then(|v| v.l()).map_err(|e| jerr(env, e))?;
+            let alg = env.new_string("HmacSHA256").map_err(|e| jerr(env, e))?;
+            let provider = env.new_string("AndroidKeyStore").map_err(|e| jerr(env, e))?;
+            let generator = env
+                .call_static_method("javax/crypto/KeyGenerator", "getInstance", "(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/KeyGenerator;", &[JValue::Object(&alg), JValue::Object(&provider)])
+                .and_then(|v| v.l())
+                .map_err(|e| jerr(env, e))?;
+            env.call_method(&generator, "init", "(Ljava/security/spec/AlgorithmParameterSpec;)V", &[JValue::Object(&spec)]).map_err(|e| jerr(env, e))?;
+            env.call_method(&generator, "generateKey", "()Ljavax/crypto/SecretKey;", &[]).map_err(|e| jerr(env, e))?;
+            Ok(())
+        }
+
+        /// The secret of the key `alias` as it stands: None when the keystore has no such key, or has one that no longer answers (the caller makes it again).
+        pub(super) fn keystore_salt_held(alias: &str) -> Option<[u8; 32]> {
+            let mut env = attach().ok()?;
+            let key = keystore_key(&mut env, alias).ok()?;
+            if key.is_null() {
+                return None;
+            }
+            keystore_secret(&mut env, &key).ok()
+        }
+
+        /// The secret of the key `alias`, the key made first when it is absent or no longer answers: in StrongBox where the device has one, else in the TEE-backed keystore.
+        /// A key made again has a new secret; the caller wraps the salt under it afresh.
+        pub(super) fn keystore_salt(alias: &str) -> io::Result<[u8; 32]> {
+            if let Some(secret) = keystore_salt_held(alias) {
+                return Ok(secret);
+            }
+            let mut env = attach()?;
+            // A key that stands but does not answer is in the way of the new one's name.
+            let _ = delete_entry(&mut env, alias);
+            // A device without StrongBox throws StrongBoxUnavailableException from generateKey, and one below API 28 has no such setter: either way the TEE-backed keystore is asked next.
+            if keystore_make(&mut env, alias, true).is_err() {
+                let _ = delete_entry(&mut env, alias);
+                keystore_make(&mut env, alias, false)?;
+            }
+            let key = keystore_key(&mut env, alias)?;
+            if key.is_null() {
+                return Err(io::Error::other("the Android Keystore made the salt key and holds none of its name"));
+            }
+            let secret = keystore_secret(&mut env, &key)?;
+            // The salt is only as good as the key's answer is the same every time: asked twice before anything is sealed under it.
+            if keystore_secret(&mut env, &key)? != secret {
+                return Err(io::Error::other("the Android Keystore gave two answers for one key and label"));
+            }
+            Ok(secret)
+        }
+
+        fn delete_entry(env: &mut JNIEnv, alias: &str) -> io::Result<()> {
+            let ks = keystore(env)?;
+            let name = env.new_string(alias).map_err(|e| jerr(env, e))?;
+            env.call_method(&ks, "deleteEntry", "(Ljava/lang/String;)V", &[JValue::Object(&name)]).map_err(|e| jerr(env, e))?;
+            Ok(())
+        }
+
+        /// Delete the key `alias` from the Android Keystore; a key already gone is not an error.
+        pub(super) fn keystore_salt_destroy(alias: &str) -> io::Result<()> {
+            let mut env = attach()?;
+            delete_entry(&mut env, alias)
         }
 
         /// The Application context without a Java-side handoff.
