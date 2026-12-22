@@ -1327,31 +1327,245 @@ pub mod device {
     pub const PAPERS_LABEL: &[u8] = b"tohu.device-papers.v0:";
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    pub use tpm::{tpm_hmac, tpm_nv_define, tpm_nv_probe, tpm_nv_read, tpm_nv_undefine, tpm_nv_write, tpm_plate, tpm_random, tpm_root, NV_PROBE_INDEX, NV_SALT_INDEX};
+    pub use tpm::{tpm_hmac, tpm_nv_define, tpm_nv_probe, tpm_nv_read, tpm_nv_undefine, tpm_nv_write, tpm_plate, tpm_random, tpm_root, NV_PROBE_INDEX, NV_SALT_INDEX, NV_SALT_INDEX_SECOND};
 
-    /// The device's CHIP-HELD VAULT SALT (photon docs/global-vault.md "Per-domain separation", the 2026-11-24 decision): 32 bytes only this chip produces, minted at the first ask, destroyed by [`chip_salt_destroy`] (the shred: the sealed values on disk are dead whatever the flash remembers).
-    /// Linux: 32 chip-random bytes in an owner-defined NV index ([`tpm::NV_SALT_INDEX`]). Windows: the hash of a Platform Crypto Provider RSA key's deterministic signature over a fixed label, since TBS blocks `NV_DefineSpace` to a user process (TBS_E_COMMAND_BLOCKED, probed 2026-12-02).
-    /// Err when the machine has no chip this process may use; the caller then keeps its salt in the vault's device scope.
-    #[cfg(target_os = "linux")]
-    pub fn chip_salt() -> io::Result<[u8; 32]> {
-        tpm::nv_salt()
+    /// The device's CHIP-HELD VAULT SALT (photon docs/global-vault.md "Per-domain separation", the 2026-11-24 decision): 32 bytes only this chip produces, minted at the first ask, destroyed by [`chip_salt_destroy`] (the shred: the sealed values on disk are dead without it).
+    /// Linux: 32 chip-random bytes in an owner-defined NV index ([`tpm::NV_SALT_INDEX`]). Windows: the hash of a Platform Crypto Provider RSA key's deterministic signature over a fixed label, since TBS blocks `NV_DefineSpace` to a user process (TBS_E_COMMAND_BLOCKED, measured 2026-12-02).
+    /// KEPT TWICE (owner, 2026-12-22): everything else a device holds is redundant, so the salt is too. Linux holds the same 32 bytes in a second index ([`tpm::NV_SALT_INDEX_SECOND`]); Windows makes a second key, and each key unlocks the salt thru a 32-byte wrap (the salt XOR that key's secret) the caller keeps.
+    /// The caller keeps a [`SaltKept`] beside its vault: the salt's mark, which tells a good copy from a damaged one, and the two wraps. A copy found lost or damaged is made again from the other in the same ask.
+    /// A chip clear takes both copies: they share the chip, and the redundancy is against one slot's damage, not against the chip's loss.
+    #[cfg(any(target_os = "linux", target_os = "windows", test))]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SaltKept {
+        /// The salt's mark ([`chip_salt_mark`]).
+        pub mark: [u8; 32],
+        /// Per copy, what XORs with the copy's secret to give the salt: zeros on Linux, where the index holds the salt itself.
+        pub wraps: [[u8; 32]; 2],
     }
 
-    /// Destroy the chip-held salt: the index undefined. Every value sealed with it is unreadable from here on.
+    /// What one ask of the chip gave: the salt, what the caller now keeps, which copies gave the salt before any mending, which were made again, and why a mend failed.
+    #[cfg(any(target_os = "linux", target_os = "windows", test))]
+    #[derive(Debug)]
+    pub struct ChipSalt {
+        pub salt: [u8; 32],
+        pub kept: SaltKept,
+        pub good: [bool; 2],
+        pub mended: [bool; 2],
+        pub fault: Option<io::Error>,
+    }
+
+    /// A salt's mark: a one-way hash under a context of its own, so the mark at rest gives nothing of the salt.
+    #[cfg(any(target_os = "linux", target_os = "windows", test))]
+    pub fn chip_salt_mark(salt: &[u8; 32]) -> [u8; 32] {
+        blake3::derive_key("tohu vault salt mark v0", salt)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", test))]
+    fn xor32(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+        core::array::from_fn(|i| a[i] ^ b[i])
+    }
+
+    /// The one decision both platforms share, over whatever holds the two copies.
+    /// `held(copy)` is the copy's secret as it stands (None when lost), `mend(copy, salt)` makes that copy give `salt` again and answers its wrap, `mint()` makes the first copy on a device that never had a salt.
+    /// `bare` says a copy's secret IS the salt (Linux), so the second copy stands in when no record is kept; on Windows a key without its wrap gives nothing.
+    /// With a record, a salt is only ever one whose mark matches: where neither copy gives it the ask is refused and NOTHING is minted, since a fresh salt opens nothing and its vault's loaders would write empty lists over the sealed ones.
+    #[cfg(any(target_os = "linux", target_os = "windows", test))]
+    fn settle_salt(kept: Option<&SaltKept>, bare: bool, held: &mut dyn FnMut(usize) -> Option<[u8; 32]>, mend: &mut dyn FnMut(usize, &[u8; 32]) -> io::Result<[u8; 32]>, mint: &mut dyn FnMut() -> io::Result<[u8; 32]>) -> io::Result<ChipSalt> {
+        let secrets = [held(0), held(1)];
+        let (salt, mut wraps, good) = match kept {
+            Some(k) => {
+                let open = |copy: usize| secrets[copy].map(|s| xor32(&s, &k.wraps[copy])).filter(|c| chip_salt_mark(c) == k.mark);
+                let opened = [open(0), open(1)];
+                let salt = opened[0].or(opened[1]).ok_or_else(|| io::Error::other("the vault salt's two copies are both lost or damaged"))?;
+                (salt, k.wraps, [opened[0].is_some(), opened[1].is_some()])
+            }
+            // No record: the device of before the second copy, or a first ask. The first copy is the salt, as it always was.
+            None => match (secrets[0], secrets[1]) {
+                (Some(first), second) => (first, [[0u8; 32]; 2], [true, bare && second == Some(first)]),
+                (None, Some(second)) if bare => (second, [[0u8; 32]; 2], [false, true]),
+                _ => (mint()?, [[0u8; 32]; 2], [true, false]),
+            },
+        };
+        let mut mended = [false; 2];
+        let mut fault = None;
+        for copy in 0..2 {
+            if !good[copy] {
+                match mend(copy, &salt) {
+                    Ok(wrap) => {
+                        wraps[copy] = wrap;
+                        mended[copy] = true;
+                    }
+                    Err(e) => fault = Some(e),
+                }
+            }
+        }
+        Ok(ChipSalt { salt, kept: SaltKept { mark: chip_salt_mark(&salt), wraps }, good, mended, fault })
+    }
+
+    /// The chip's salt, both copies checked against what the caller keeps and a lost one made again; the caller stores the returned [`SaltKept`] when it differs from what it passed.
+    /// Err when the machine has no chip this process may use (the caller then keeps its salt in the vault's device scope), or when a record is kept and neither copy matches it.
+    #[cfg(target_os = "linux")]
+    pub fn chip_salt_kept(kept: Option<&SaltKept>) -> io::Result<ChipSalt> {
+        const INDEXES: [u32; 2] = [tpm::NV_SALT_INDEX, tpm::NV_SALT_INDEX_SECOND];
+        settle_salt(kept, true, &mut |copy| tpm::nv_salt_held(INDEXES[copy]), &mut |copy, salt| tpm::nv_salt_mend(INDEXES[copy], salt).map(|()| [0u8; 32]), &mut tpm::nv_salt_mint)
+    }
+
+    /// Destroy the chip-held salt: both indexes undefined. Every value sealed with it is unreadable from here on.
     #[cfg(target_os = "linux")]
     pub fn chip_salt_destroy() -> io::Result<()> {
-        tpm::tpm_nv_undefine(tpm::NV_SALT_INDEX)
+        // A device of before the second copy has no second index, and undefining what is not there is an error that says nothing; one that reads must go.
+        let second_held = tpm::nv_salt_held(tpm::NV_SALT_INDEX_SECOND).is_some();
+        let second = tpm::tpm_nv_undefine(tpm::NV_SALT_INDEX_SECOND);
+        tpm::tpm_nv_undefine(tpm::NV_SALT_INDEX)?;
+        if second_held {
+            second?;
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "windows")]
-    pub fn chip_salt() -> io::Result<[u8; 32]> {
-        pcp::pcp_salt(pcp::SALT_KEY)
+    pub fn chip_salt_kept(kept: Option<&SaltKept>) -> io::Result<ChipSalt> {
+        const KEYS: [&str; 2] = [pcp::SALT_KEY, pcp::SALT_KEY_SECOND];
+        // A key made again has a new secret, so its mend is a new wrap; a key that stands but whose wrap was lost is wrapped again as it is.
+        settle_salt(kept, false, &mut |copy| pcp::pcp_salt_held(KEYS[copy]), &mut |copy, salt| pcp::pcp_salt(KEYS[copy]).map(|secret| xor32(salt, &secret)), &mut || pcp::pcp_salt(pcp::SALT_KEY))
     }
 
-    /// Destroy the chip-held salt: the key deleted from the provider. Every value sealed with it is unreadable from here on.
+    /// Destroy the chip-held salt: both keys deleted from the provider. Every value sealed with it is unreadable from here on.
     #[cfg(target_os = "windows")]
     pub fn chip_salt_destroy() -> io::Result<()> {
-        pcp::pcp_salt_destroy(pcp::SALT_KEY)
+        let second = pcp::pcp_salt_destroy(pcp::SALT_KEY_SECOND);
+        pcp::pcp_salt_destroy(pcp::SALT_KEY)?;
+        second
+    }
+
+    #[cfg(test)]
+    mod salt_tests {
+        use super::*;
+
+        /// Two copies in memory, held bare (Linux's shape) or behind a secret each (Windows's), with the counts of what was asked of them.
+        struct Copies {
+            bare: bool,
+            secrets: [Option<[u8; 32]>; 2],
+            minted: u8,
+            made: u8,
+        }
+
+        impl Copies {
+            fn ask(&mut self, kept: Option<&SaltKept>) -> io::Result<ChipSalt> {
+                let bare = self.bare;
+                let cell = core::cell::RefCell::new(self);
+                settle_salt(
+                    kept,
+                    bare,
+                    &mut |copy| cell.borrow().secrets[copy],
+                    &mut |copy, salt| {
+                        let mut c = cell.borrow_mut();
+                        if c.bare {
+                            c.secrets[copy] = Some(*salt);
+                            return Ok([0u8; 32]);
+                        }
+                        // A key that stands keeps its secret; one that is gone is made with a new one.
+                        if c.secrets[copy].is_none() {
+                            c.made += 1;
+                            c.secrets[copy] = Some([0xa0 + c.made; 32]);
+                        }
+                        Ok(xor32(salt, &c.secrets[copy].unwrap()))
+                    },
+                    &mut || {
+                        let mut c = cell.borrow_mut();
+                        c.minted += 1;
+                        c.secrets[0] = Some([0x51; 32]);
+                        Ok([0x51; 32])
+                    },
+                )
+            }
+        }
+
+        fn both_shapes(run: impl Fn(Copies)) {
+            run(Copies { bare: true, secrets: [None, None], minted: 0, made: 0 });
+            run(Copies { bare: false, secrets: [None, None], minted: 0, made: 0 });
+        }
+
+        /// A first ask mints once, makes the second copy in the same ask, and every later ask gives the same salt with nothing to mend.
+        #[test]
+        fn a_first_ask_mints_and_keeps_two_copies() {
+            both_shapes(|mut c| {
+                let first = c.ask(None).unwrap();
+                assert_eq!((first.good, first.mended, c.minted), ([true, false], [false, true], 1));
+                assert_eq!(first.kept.mark, chip_salt_mark(&first.salt));
+                let again = c.ask(Some(&first.kept)).unwrap();
+                assert_eq!((again.salt, again.kept, again.good, again.mended, c.minted), (first.salt, first.kept, [true, true], [false, false], 1));
+            });
+        }
+
+        /// A device of before the second copy (one copy, no record) keeps the salt it had.
+        #[test]
+        fn the_salt_of_before_the_second_copy_stands() {
+            both_shapes(|mut c| {
+                c.secrets[0] = Some([7; 32]);
+                let got = c.ask(None).unwrap();
+                assert_eq!((got.salt, got.mended, c.minted), ([7; 32], [false, true], 0));
+            });
+        }
+
+        /// Either copy lost, or damaged where it stands, leaves the salt readable and is made again from the other.
+        #[test]
+        fn either_copy_alone_gives_the_salt_and_mends_the_other() {
+            both_shapes(|mut c| {
+                let first = c.ask(None).unwrap();
+                let mut kept = first.kept;
+                for lost in 0..2 {
+                    for damage in [None, Some([0xee; 32])] {
+                        c.secrets[lost] = damage;
+                        let got = c.ask(Some(&kept)).unwrap();
+                        assert_eq!(got.salt, first.salt);
+                        assert!(!got.good[lost] && got.good[lost ^ 1] && got.mended[lost] && got.fault.is_none());
+                        kept = got.kept;
+                        let healed = c.ask(Some(&kept)).unwrap();
+                        assert_eq!((healed.salt, healed.good, healed.kept), (first.salt, [true, true], kept));
+                    }
+                }
+                assert_eq!(c.minted, 1);
+            });
+        }
+
+        /// With a record kept and neither copy matching it, the ask is refused and nothing is minted or written.
+        #[test]
+        fn both_copies_lost_refuses_and_mints_nothing() {
+            both_shapes(|mut c| {
+                let first = c.ask(None).unwrap();
+                c.secrets = [None, Some([0xee; 32])];
+                assert!(c.ask(Some(&first.kept)).is_err());
+                assert_eq!((c.minted, c.secrets), (1, [None, Some([0xee; 32])]));
+            });
+        }
+
+        /// A wrap lost from the record (zeros where a wrap stood) is one copy's damage, not the salt's.
+        #[test]
+        fn a_lost_wrap_is_made_again() {
+            let mut c = Copies { bare: false, secrets: [None, None], minted: 0, made: 0 };
+            let first = c.ask(None).unwrap();
+            let mut kept = first.kept;
+            kept.wraps[1] = [0; 32];
+            let got = c.ask(Some(&kept)).unwrap();
+            assert_eq!((got.salt, got.kept, got.mended), (first.salt, first.kept, [false, true]));
+        }
+
+        /// No record and the first index gone: Linux's second index holds the salt itself and stands in.
+        #[test]
+        fn a_bare_second_copy_stands_in_without_a_record() {
+            let mut c = Copies { bare: true, secrets: [None, Some([9; 32])], minted: 0, made: 0 };
+            let got = c.ask(None).unwrap();
+            assert_eq!((got.salt, got.good, got.mended, c.minted), ([9; 32], [false, true], [true, false], 0));
+        }
+
+        /// A mend that fails leaves the salt answered and the fault said, and the next ask tries again.
+        #[test]
+        fn a_failed_mend_still_answers() {
+            let got = settle_salt(None, true, &mut |copy| [Some([3; 32]), None][copy], &mut |_, _| Err(io::Error::other("no room")), &mut || unreachable!()).unwrap();
+            assert_eq!((got.salt, got.good, got.mended), ([3; 32], [true, false], [false, false]));
+            assert!(got.fault.is_some());
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -1388,6 +1602,8 @@ pub mod device {
         const PROVIDER: &str = "Microsoft Platform Crypto Provider";
         /// The salt key's name in the user's key store; versioned like every context in the crate.
         pub(super) const SALT_KEY: &str = "tohu.vault-salt.v0";
+        /// The second copy's key ([`super::chip_salt_kept`]).
+        pub(super) const SALT_KEY_SECOND: &str = "tohu.vault-salt.second.v0";
         /// The probe's key: made, used and deleted in one run, never the salt's.
         pub(super) const PROBE_KEY: &str = "tohu.vault-salt.probe";
         /// What the key signs: a fixed label, pre-hashed here; the padding names SHA-256 for the DigestInfo and the chip pads whatever 32 bytes it is handed.
@@ -1537,6 +1753,22 @@ pub mod device {
                 n.free(key);
                 salt
             })();
+            n.free(provider);
+            result
+        }
+
+        /// The secret of `key_name` as it stands, or None when this user has no such key or it does not answer; never makes one.
+        pub(super) fn pcp_salt_held(key_name: &str) -> Option<[u8; 32]> {
+            let n = Ncrypt::load().ok()?;
+            let provider = n.provider().ok()?;
+            let result = match n.open(provider, key_name) {
+                Ok(Some(key)) => {
+                    let salt = n.salt_of(key).ok();
+                    n.free(key);
+                    salt
+                }
+                _ => None,
+            };
             n.free(provider);
             result
         }
@@ -2090,20 +2322,37 @@ pub mod device {
         /// Where the vault salt lives on Linux: an owner-defined index of 32 bytes, minted from the chip's own randomness, destroyed by `TPM2_NV_UndefineSpace` ([`super::chip_salt_destroy`]).
         pub const NV_SALT_INDEX: u32 = 0x0150_0B5A;
 
-        /// The salt as the chip holds it; a chip that holds none has it minted (defined, filled from GetRandom) and read back, so two asks agree.
-        // Linux's salt alone: Windows blocks NV_DefineSpace to a user process and takes the Platform Crypto Provider path, so this is unused there.
+        /// The second copy's index: the same 32 bytes, so one damaged index leaves the salt readable ([`super::chip_salt_kept`]).
+        pub const NV_SALT_INDEX_SECOND: u32 = 0x0150_0B5B;
+
+        /// The 32 bytes an index holds, or None when it is undefined, unwritten, unreadable or of another length.
+        // Linux's salt alone: Windows blocks NV_DefineSpace to a user process and takes the Platform Crypto Provider path, so these three are unused there.
         #[allow(dead_code)]
-        pub fn nv_salt() -> io::Result<[u8; 32]> {
-            let as_salt = |b: Vec<u8>| -> io::Result<[u8; 32]> {
-                <[u8; 32]>::try_from(b.as_slice()).map_err(|_| io::Error::other("tpm: the salt index holds other than 32 bytes"))
-            };
-            if let Ok(b) = tpm_nv_read(NV_SALT_INDEX, 32) {
-                return as_salt(b);
+        pub(super) fn nv_salt_held(index: u32) -> Option<[u8; 32]> {
+            // WHY try_from: the chip answers with whatever length the index was defined at, and an index some other program defined at this address is not a salt.
+            tpm_nv_read(index, 32).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+        }
+
+        /// One index made to hold `salt`: written where it is defined, defined first where it is not, then read back so a write that did not take is an error and not a copy.
+        #[allow(dead_code)]
+        pub(super) fn nv_salt_mend(index: u32, salt: &[u8; 32]) -> io::Result<()> {
+            if tpm_nv_write(index, salt).is_err() {
+                tpm_nv_define(index, 32)?;
+                tpm_nv_write(index, salt)?;
             }
+            if nv_salt_held(index) != Some(*salt) {
+                return Err(io::Error::other("tpm: the salt index does not read back what was written"));
+            }
+            Ok(())
+        }
+
+        /// A chip that holds no salt has one minted in the first index (defined, filled from GetRandom) and read back, so two asks agree.
+        #[allow(dead_code)]
+        pub(super) fn nv_salt_mint() -> io::Result<[u8; 32]> {
             tpm_nv_define(NV_SALT_INDEX, 32)?;
             let fresh = tpm_random(32)?;
             tpm_nv_write(NV_SALT_INDEX, &fresh)?;
-            as_salt(tpm_nv_read(NV_SALT_INDEX, 32)?)
+            nv_salt_held(NV_SALT_INDEX).ok_or_else(|| io::Error::other("tpm: the salt index does not read back after its mint"))
         }
 
         /// THE NV PROBE (2026-12-02): may a user process keep a destroyable salt in this chip's NV storage under the storage hierarchy's empty authorization? Define 32 bytes at [`NV_PROBE_INDEX`], write 32 chip-random bytes, read them back, undefine, and report each step with the chip's response code; a leftover index from an earlier run is undefined first. Nothing stays in the chip after it.
