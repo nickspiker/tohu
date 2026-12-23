@@ -87,6 +87,12 @@ mod mac {
             return println!("\nRESULT: statfs of / failed; nothing was made");
         };
         println!("\n/ is {root_fs} on {root_dev}");
+        // / is a snapshot of a volume (`/dev/disk3s3s1`), and addVolume refuses anything but the container itself (-69630, found 2026-12-22): the container is the device name up to its first slice mark.
+        let Some(whole) = root_dev.strip_prefix("/dev/disk").map(|rest| rest.chars().take_while(char::is_ascii_digit).collect::<String>()).filter(|d| !d.is_empty()) else {
+            return println!("\nRESULT: {root_dev} is not a /dev/disk name; nothing was made");
+        };
+        let container = format!("/dev/disk{whole}");
+        println!("its container is taken to be {container}");
 
         let name = format!("{NAME}-{}", std::process::id());
         let dir = Path::new("/Volumes").join(&name);
@@ -96,8 +102,8 @@ mod mac {
         let at = dir.to_string_lossy().into_owned();
 
         // A quota keeps the volume from ever growing into the container; a diskutil that refuses the option is asked again without it.
-        let added = step("add a volume with a quota", "diskutil", &["apfs", "addVolume", &root_dev, "APFS", &name, "-quota", "64m"])
-            || step("add a volume with no quota", "diskutil", &["apfs", "addVolume", &root_dev, "APFS", &name]);
+        let added = step("add a volume with a quota", "diskutil", &["apfs", "addVolume", &container, "APFS", &name, "-quota", "64m"])
+            || step("add a volume with no quota", "diskutil", &["apfs", "addVolume", &container, "APFS", &name]);
 
         // Ours only when something is mounted exactly at the path that did not exist before, from a device that is not /'s.
         let ours = mounted(&dir).filter(|(dev, on, _)| *on == dir && *dev != root_dev);
