@@ -1334,7 +1334,8 @@ pub mod device {
     /// KEPT TWICE (owner, 2026-12-22): everything else a device holds is redundant, so the salt is too. Linux holds the same 32 bytes in a second index ([`tpm::NV_SALT_INDEX_SECOND`]); Windows makes a second key, and each key unlocks the salt thru a 32-byte wrap (the salt XOR that key's secret) the caller keeps.
     /// The caller keeps a [`SaltKept`] beside its vault: the salt's mark, which tells a good copy from a damaged one, and the two wraps. A copy found lost or damaged is made again from the other in the same ask.
     /// A chip clear takes both copies: they share the chip, and the redundancy is against one slot's damage, not against the chip's loss.
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android", test))]
+    /// macOS (owner, 2026-12-22): a Mac has no slot an app can write and later destroy, but on Apple silicon every APFS volume has a key of its own that the Secure Enclave keeps, and deleting the volume erases it. So the salt is 32 random bytes on each of two small volumes the user makes without elevation ([`apfs`]), and the shred deletes both.
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android", target_os = "macos", test))]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct SaltKept {
         /// The salt's mark ([`chip_salt_mark`]).
@@ -1344,7 +1345,7 @@ pub mod device {
     }
 
     /// What one ask of the chip gave: the salt, what the caller now keeps, which copies gave the salt before any mending, which were made again, and why a mend failed.
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android", test))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android", target_os = "macos", test))]
     #[derive(Debug)]
     pub struct ChipSalt {
         pub salt: [u8; 32],
@@ -1355,12 +1356,12 @@ pub mod device {
     }
 
     /// A salt's mark: a one-way hash under a context of its own, so the mark at rest gives nothing of the salt.
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android", test))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android", target_os = "macos", test))]
     pub fn chip_salt_mark(salt: &[u8; 32]) -> [u8; 32] {
         blake3::derive_key("tohu vault salt mark v0", salt)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android", test))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android", target_os = "macos", test))]
     fn xor32(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
         core::array::from_fn(|i| a[i] ^ b[i])
     }
@@ -1369,7 +1370,7 @@ pub mod device {
     /// `held(copy)` is the copy's secret as it stands (None when lost), `mend(copy, salt)` makes that copy give `salt` again and answers its wrap, `mint()` makes the first copy on a device that never had a salt.
     /// `bare` says a copy's secret IS the salt (Linux), so the second copy stands in when no record is kept; on Windows a key without its wrap gives nothing.
     /// With a record, a salt is only ever one whose mark matches: where neither copy gives it the ask is refused and NOTHING is minted, since a fresh salt opens nothing and its vault's loaders would write empty lists over the sealed ones.
-    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android", test))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android", target_os = "macos", test))]
     fn settle_salt(kept: Option<&SaltKept>, bare: bool, held: &mut dyn FnMut(usize) -> Option<[u8; 32]>, mend: &mut dyn FnMut(usize, &[u8; 32]) -> io::Result<[u8; 32]>, mint: &mut dyn FnMut() -> io::Result<[u8; 32]>) -> io::Result<ChipSalt> {
         let secrets = [held(0), held(1)];
         let (salt, mut wraps, good) = match kept {
@@ -1452,6 +1453,223 @@ pub mod device {
         let second = android::keystore_salt_destroy(android::SALT_KEY_SECOND);
         android::keystore_salt_destroy(android::SALT_KEY)?;
         second
+    }
+
+    /// macOS, Apple silicon only: the salt itself on each of two APFS volumes of this user's ([`apfs`]), mounted for the read and unmounted after.
+    /// Err where the volumes cannot be made (an Intel Mac, a user `diskutil` refuses, a managed machine); the caller then keeps its salt in the vault's device scope and says its vault cannot be destroyed in the chip.
+    #[cfg(target_os = "macos")]
+    pub fn chip_salt_kept(kept: Option<&SaltKept>) -> io::Result<ChipSalt> {
+        apfs::silicon()?;
+        apfs_salt(&apfs::names(), kept)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn apfs_salt(names: &[String; 2], kept: Option<&SaltKept>) -> io::Result<ChipSalt> {
+        // A mount and an unmount take about half a second a volume (measured 2026-12-22), and this is asked at every launch: the two volumes are read side by side.
+        let secrets = std::thread::scope(|s| {
+            let first = s.spawn(|| apfs::held(&names[0]));
+            let second = apfs::held(&names[1]);
+            [first.join().ok().flatten(), second]
+        });
+        settle_salt(kept, true, &mut |copy| secrets[copy], &mut |copy, salt| apfs::keep(&names[copy], salt).map(|()| [0u8; 32]), &mut || apfs::mint(&names[0]))
+    }
+
+    /// The salt's whole life on two volumes of the probe's own names, run by hand on a Mac before any vault depends on it: a first ask, a second, one volume deleted and made again, both destroyed. Nothing of it stays; the real salt's volumes are never touched.
+    #[cfg(target_os = "macos")]
+    pub fn apfs_salt_probe() -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        let names = apfs::names().map(|n| n.replacen("tohu-salt", "tohu-salt-probe", 1));
+        let _ = writeln!(out, "Apple silicon: {:?}", apfs::silicon());
+        if names.iter().any(|n| apfs::exists(n)) {
+            let _ = writeln!(out, "a probe volume stands already ({} or {}); delete it in Disk Utility and run again", names[0], names[1]);
+            return out;
+        }
+        let started = std::time::Instant::now();
+        let first = match apfs_salt(&names, None) {
+            Ok(got) => got,
+            Err(e) => {
+                let _ = writeln!(out, "first ask REFUSED: {e}");
+                let _ = writeln!(out, "cleanup: {:?} {:?}", apfs::exists(&names[0]).then(|| apfs::destroy(&names[0])), apfs::exists(&names[1]).then(|| apfs::destroy(&names[1])));
+                return out;
+            }
+        };
+        let _ = writeln!(out, "first ask: good {:?} mended {:?} fault {:?} after {:?}", first.good, first.mended, first.fault, started.elapsed());
+        let started = std::time::Instant::now();
+        let again = apfs_salt(&names, Some(&first.kept));
+        let _ = writeln!(out, "second ask: same salt {:?}, good {:?} after {:?}", again.as_ref().map(|g| g.salt == first.salt).map_err(|e| e.to_string()), again.as_ref().map(|g| g.good).ok(), started.elapsed());
+        let _ = writeln!(out, "first volume deleted: {:?}", apfs::destroy(&names[0]));
+        let healed = apfs_salt(&names, Some(&first.kept));
+        let _ = writeln!(out, "ask with the first gone: same salt {:?}, good {:?} mended {:?}", healed.as_ref().map(|g| g.salt == first.salt).map_err(|e| e.to_string()), healed.as_ref().map(|g| g.good).ok(), healed.as_ref().map(|g| g.mended).ok());
+        let _ = writeln!(out, "destroyed: second {:?}, first {:?}", apfs::destroy(&names[1]), apfs::destroy(&names[0]));
+        let _ = writeln!(out, "after the destroy: an ask with the record is refused: {}; volumes standing: {} {}", apfs_salt(&names, Some(&first.kept)).is_err(), apfs::exists(&names[0]), apfs::exists(&names[1]));
+        out
+    }
+
+    /// Destroy the chip-held salt: both volumes deleted, and with each the key the enclave kept for it. Every value sealed with the salt is unreadable from here on.
+    #[cfg(target_os = "macos")]
+    pub fn chip_salt_destroy() -> io::Result<()> {
+        let names = apfs::names();
+        // A second volume that is not there has nothing to destroy; a first that is not there is said, as the other platforms say it.
+        let second = if apfs::exists(&names[1]) { apfs::destroy(&names[1]) } else { Ok(()) };
+        apfs::destroy(&names[0])?;
+        second
+    }
+
+    /// The salt's volumes on a Mac, thru `diskutil` as an ordinary user (measured 2026-12-22 on macOS 26.5.2, an M1, an administrator's account: add, mount, unmount and delete with no prompt and no elevation; the new volume listed "Encrypted at rest"; the delete printed "Erasing any xART session").
+    /// Not measured: a standard (non-administrator) account, and whether the enclave's key is truly gone after the delete, which nothing an app can run will show.
+    /// A volume is known as ours by where the kernel says it is mounted, never by text `diskutil` printed.
+    #[cfg(target_os = "macos")]
+    mod apfs {
+        use std::ffi::{CStr, CString};
+        use std::io::{self, Read, Write};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::path::{Path, PathBuf};
+        use std::process::Command;
+
+        /// The one file a salt volume holds.
+        const FILE: &str = "salt";
+
+        /// The two volumes of this user: a volume is the machine's, its files are their maker's, so each account has its own pair.
+        pub fn names() -> [String; 2] {
+            // SAFETY: getuid takes nothing and cannot fail.
+            let uid = unsafe { libc::getuid() };
+            [format!("tohu-salt-{uid:x}"), format!("tohu-salt-{uid:x}-second")]
+        }
+
+        /// Ok on Apple silicon, where every volume of the internal disk is encrypted under a key of its own.
+        /// An Intel Mac is refused: one without a T2 encrypts nothing, so deleting a volume there destroys no key, and the two are not told apart without reading a tool's text.
+        pub fn silicon() -> io::Result<()> {
+            let mut value: i32 = 0;
+            let mut len = core::mem::size_of::<i32>();
+            // SAFETY: the name is NUL-terminated, and `value` with `len` is a buffer of exactly the four bytes the kernel writes for this integer.
+            let got = unsafe { libc::sysctlbyname(c"hw.optional.arm64".as_ptr(), (&mut value as *mut i32).cast(), &mut len, core::ptr::null_mut(), 0) };
+            if got == 0 && value == 1 {
+                Ok(())
+            } else {
+                Err(io::Error::other("not Apple silicon: a volume of this Mac may have no key of its own"))
+            }
+        }
+
+        fn diskutil(args: &[&str]) -> io::Result<()> {
+            let out = Command::new("diskutil").args(args).output()?;
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!("diskutil {} failed: {}", args[0], String::from_utf8_lossy(&out.stderr).trim())))
+            }
+        }
+
+        /// Where `path` is mounted from and at, and as what, as the kernel says.
+        fn mounted(path: &Path) -> Option<(String, PathBuf, String)> {
+            let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+            // SAFETY: statfs is plain data, and all zeros is a value of it.
+            let mut s: libc::statfs = unsafe { core::mem::zeroed() };
+            // SAFETY: `c` is a NUL-terminated path and `s` is a statfs the call fills.
+            if unsafe { libc::statfs(c.as_ptr(), &mut s) } != 0 {
+                return None;
+            }
+            // SAFETY: the kernel NUL-terminates each of the three names inside its fixed array.
+            let text = |p: *const libc::c_char| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+            Some((text(s.f_mntfromname.as_ptr()), PathBuf::from(text(s.f_mntonname.as_ptr())), text(s.f_fstypename.as_ptr())))
+        }
+
+        fn at(name: &str) -> PathBuf {
+            Path::new("/Volumes").join(name)
+        }
+
+        /// The device of the volume mounted exactly at this name's place, when it is an APFS volume other than the one `/` is on.
+        fn ours(name: &str) -> Option<String> {
+            let root = mounted(Path::new("/"))?.0;
+            let place = at(name);
+            mounted(&place).filter(|(dev, on, fs)| *on == place && fs == "apfs" && *dev != root).map(|(dev, ..)| dev)
+        }
+
+        /// Whether a volume of this name stands, mounted or not.
+        pub fn exists(name: &str) -> bool {
+            ours(name).is_some() || diskutil(&["info", name]).is_ok()
+        }
+
+        /// The volume mounted, and its device. Kept out of the Finder where this `diskutil` knows how.
+        fn open(name: &str) -> io::Result<String> {
+            if let Some(dev) = ours(name) {
+                return Ok(dev);
+            }
+            diskutil(&["mount", "nobrowse", name]).or_else(|_| diskutil(&["mount", name]))?;
+            ours(name).ok_or_else(|| io::Error::other("the salt volume mounted somewhere other than its own place"))
+        }
+
+        /// Unmounted again: it is mounted only while read. A refusal (another process reading it) leaves it mounted, which costs nothing.
+        fn close(dev: &str) {
+            let _ = diskutil(&["unmount", dev]);
+        }
+
+        /// A new volume in the container `/` is in, mounted by the system at its name's place.
+        fn add(name: &str) -> io::Result<String> {
+            if at(name).exists() {
+                return Err(io::Error::other("something that is not the salt volume stands at its place"));
+            }
+            let root = mounted(Path::new("/")).ok_or_else(|| io::Error::other("statfs of / failed"))?.0;
+            // `/` is a snapshot of a volume (`/dev/disk3s3s1`) and addVolume takes the container alone: the device name up to its first slice mark.
+            let whole: String = root.strip_prefix("/dev/disk").ok_or_else(|| io::Error::other("/ is not on a /dev/disk device"))?.chars().take_while(char::is_ascii_digit).collect();
+            let container = format!("/dev/disk{whole}");
+            // The quota keeps the volume from ever growing into the container; a diskutil that refuses the option is asked again without it.
+            diskutil(&["apfs", "addVolume", &container, "APFS", name, "-quota", "64m"]).or_else(|_| diskutil(&["apfs", "addVolume", &container, "APFS", name]))?;
+            ours(name).ok_or_else(|| io::Error::other("the new salt volume is not mounted at its place"))
+        }
+
+        fn read(name: &str) -> Option<[u8; 32]> {
+            let dev = open(name).ok()?;
+            let bytes = std::fs::read(at(name).join(FILE));
+            close(&dev);
+            // WHY try_from: the file is read from disk, and one of another length is no salt.
+            <[u8; 32]>::try_from(bytes.ok()?.as_slice()).ok()
+        }
+
+        /// The salt this volume holds; None when the volume or its file is gone.
+        /// Asked twice: another process of this user may unmount the volume between this one's mount and its read.
+        pub fn held(name: &str) -> Option<[u8; 32]> {
+            read(name).or_else(|| read(name))
+        }
+
+        /// Make this volume hold `salt`, making the volume where it is gone; read back before it is believed.
+        pub fn keep(name: &str, salt: &[u8; 32]) -> io::Result<()> {
+            let dev = match open(name) {
+                Ok(dev) => dev,
+                Err(_) => add(name)?,
+            };
+            let path = at(name).join(FILE);
+            let wrote = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path).and_then(|mut f| {
+                f.write_all(salt)?;
+                f.sync_all()
+            });
+            let back = std::fs::read(&path);
+            close(&dev);
+            wrote?;
+            if back?.as_slice() == salt {
+                Ok(())
+            } else {
+                Err(io::Error::other("the salt volume did not give back what was written"))
+            }
+        }
+
+        /// A first salt: 32 bytes from the system's generator, kept on this volume.
+        pub fn mint(name: &str) -> io::Result<[u8; 32]> {
+            let mut salt = [0u8; 32];
+            std::fs::File::open("/dev/urandom")?.read_exact(&mut salt)?;
+            keep(name, &salt)?;
+            Ok(salt)
+        }
+
+        /// Delete this volume, and with it the key the enclave kept for it.
+        pub fn destroy(name: &str) -> io::Result<()> {
+            if !exists(name) {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "no salt volume"));
+            }
+            let dev = open(name)?;
+            diskutil(&["apfs", "deleteVolume", &dev])
+        }
     }
 
     #[cfg(test)]

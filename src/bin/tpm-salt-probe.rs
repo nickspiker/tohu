@@ -11,7 +11,12 @@ fn main() {
         println!("== Platform Crypto Provider");
         print!("{}", tohu::device::pcp_probe());
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    {
+        println!("== APFS salt volumes");
+        print!("{}", tohu::device::apfs_salt_probe());
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     println!("no chip path on this platform");
     // A double-click on Windows opens a console that closes with the process: wait for Enter so the answer can be read and copied.
     println!("Press Enter to close.");
