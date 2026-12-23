@@ -82,6 +82,8 @@ mod mac {
         println!("apfs_probe: effective user id {euid}{}", if euid == 0 { " (ROOT: run it as an ordinary user, or the answer means nothing)" } else { "" });
         step("the system", "sw_vers", &[]);
         step("the processor", "sysctl", &["-n", "machdep.cpu.brand_string"]);
+        // Whether the user is in `admin` decides what the answer covers: a standard user may be refused what an administrator is allowed.
+        step("the groups of the user", "id", &["-Gn"]);
 
         let Some((root_dev, _, root_fs)) = mounted(Path::new("/")) else {
             return println!("\nRESULT: statfs of / failed; nothing was made");
@@ -112,6 +114,8 @@ mod mac {
         };
         println!("\nour volume is {fs} on {dev}, mounted at {at}");
         step("what the system says of it", "diskutil", &["info", &dev]);
+        // `diskutil info` says only "FileVault: No"; the container list is where a volume is marked "Encrypted at rest", so it is asked while ours still exists.
+        step("the container while our volume is in it", "diskutil", &["apfs", "list", &container]);
 
         let file = dir.join("salt");
         let wrote = secret().filter(|s| std::fs::write(&file, s).is_ok());
