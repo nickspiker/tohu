@@ -360,16 +360,34 @@ fn session_dir(create: bool) -> Option<std::path::PathBuf> {
     if cfg!(target_os = "ferros") {
         return None;
     }
+    let tag = SESSION_TAG.lock().unwrap().clone();
     if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()) {
-        let dir = xdg.join("tohu");
+        let dir = xdg.join(match &tag {
+            Some(t) => format!("tohu-{t}"),
+            None => String::from("tohu"),
+        });
         if create {
             std::fs::create_dir_all(&dir).ok()?;
         }
         return Some(dir);
     }
-    let dir = std::env::temp_dir().join(format!("tohu-{}", owner_tag()));
+    let dir = std::env::temp_dir().join(match &tag {
+        Some(t) => format!("tohu-{}-{t}", owner_tag()),
+        None => format!("tohu-{}", owner_tag()),
+    });
     private_dir(&dir, create).ok()?;
     Some(dir)
+}
+
+#[cfg(feature = "std")]
+static SESSION_TAG: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Give this process a raw session file of its own, in a directory named with `tag`, beside the one every other process of the login shares.
+/// For a development stand-in device (a second instance of an app on one machine, as another device of another identity): without it the stand-in reads the real instance's session and writes its own over it.
+/// Called once, before the first session read; the capsule platforms ([`set_session_dir`], macOS, Windows) keep their one capsule and are not told apart by it.
+#[cfg(feature = "std")]
+pub fn set_session_tag(tag: &str) {
+    *SESSION_TAG.lock().unwrap() = Some(tag.to_string());
 }
 
 /// What names our private temp-dir fallback: the real uid on unix (the kernel's word, like `/run/user/<uid>`), the login name elsewhere.
