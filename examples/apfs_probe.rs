@@ -6,12 +6,12 @@
 //!
 //! What it does, each step printed with the command's own output and exit status:
 //! - reads which device `/` is on (statfs, no command output is read for it);
-//! - adds a volume named `tohu-salt-probe` to that container, mounted at a fresh directory under the temporary directory;
+//! - adds a volume named `tohu-salt-probe-<pid>` to that container, mounted where the system mounts it (`/Volumes/<name>`: a mount point of our choosing is refused to anyone but root, found 2026-12-22 on macOS 26.5.2);
 //! - writes 32 random bytes there, reads them back, unmounts, mounts again, reads them back again;
 //! - prints what `diskutil info` says of the volume (whether it is encrypted, and by what);
 //! - deletes the volume, and checks nothing is mounted there any more.
 //!
-//! It deletes only a volume it made: one mounted at its own fresh directory, on a device other than the one `/` is on.
+//! It deletes only a volume it made: one mounted at a path under `/Volumes` that did not exist before it ran, carrying its own process id in the name, on a device other than the one `/` is on.
 //! Nothing of this is used by tohu; it is here so the answer is found before anything is built on it.
 //! Whoever runs it notes what the screen did: a password or Touch ID prompt at any step is part of the answer, and the probe cannot see one.
 
@@ -88,24 +88,20 @@ mod mac {
         };
         println!("\n/ is {root_fs} on {root_dev}");
 
-        let dir = std::env::temp_dir().join(format!("{NAME}-{}", std::process::id()));
-        if let Err(e) = std::fs::create_dir(&dir) {
-            return println!("\nRESULT: the mount directory {} was not made ({e}); nothing was made", dir.display());
+        let name = format!("{NAME}-{}", std::process::id());
+        let dir = Path::new("/Volumes").join(&name);
+        if dir.exists() {
+            return println!("\nRESULT: {} is there already, so a volume mounted at it could not be told from ours; nothing was made", dir.display());
         }
-        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
-        let Some((before_dev, ..)) = mounted(&dir) else {
-            return println!("\nRESULT: statfs of the mount directory failed; nothing was made");
-        };
         let at = dir.to_string_lossy().into_owned();
 
         // A quota keeps the volume from ever growing into the container; a diskutil that refuses the option is asked again without it.
-        let added = step("add a volume with a quota", "diskutil", &["apfs", "addVolume", &root_dev, "APFS", NAME, "-quota", "64m", "-mountpoint", &at])
-            || step("add a volume with no quota", "diskutil", &["apfs", "addVolume", &root_dev, "APFS", NAME, "-mountpoint", &at]);
+        let added = step("add a volume with a quota", "diskutil", &["apfs", "addVolume", &root_dev, "APFS", &name, "-quota", "64m"])
+            || step("add a volume with no quota", "diskutil", &["apfs", "addVolume", &root_dev, "APFS", &name]);
 
-        // Ours only when something new is mounted exactly at our fresh directory, from a device that is neither /'s nor the one the directory was on before.
-        let ours = mounted(&dir).filter(|(dev, on, _)| *on == dir && *dev != root_dev && *dev != before_dev);
+        // Ours only when something is mounted exactly at the path that did not exist before, from a device that is not /'s.
+        let ours = mounted(&dir).filter(|(dev, on, _)| *on == dir && *dev != root_dev);
         let Some((dev, _, fs)) = ours else {
-            let _ = std::fs::remove_dir(&dir);
             return println!("\nRESULT: no volume of ours is mounted at {at} (addVolume {}); nothing to delete", if added { "said it succeeded" } else { "failed" });
         };
         println!("\nour volume is {fs} on {dev}, mounted at {at}");
@@ -117,14 +113,13 @@ mod mac {
         println!("\nwrote 32 random bytes and read them back: {read_first}");
 
         let unmounted = step("unmount it", "diskutil", &["unmount", &dev]);
-        let gone_while_unmounted = mounted(&dir).is_some_and(|(d, ..)| d != dev);
-        let remounted = step("mount it again", "diskutil", &["mount", "-mountPoint", &at, &dev]);
+        let gone_while_unmounted = mounted(&dir).is_none_or(|(d, ..)| d != dev);
+        let remounted = step("mount it again", "diskutil", &["mount", &dev]);
         let read_again = wrote.is_some() && std::fs::read(&file).ok().as_deref() == wrote.as_ref().map(|s| s.as_slice());
         println!("\nunmounted: {unmounted}; nothing of it at the directory while unmounted: {gone_while_unmounted}; mounted again: {remounted}; the same bytes read after the remount: {read_again}");
 
         let deleted = step("delete the volume", "diskutil", &["apfs", "deleteVolume", &dev]);
         let gone = mounted(&dir).is_none_or(|(d, ..)| d != dev);
-        let _ = std::fs::remove_dir(&dir);
         step("the container afterwards", "diskutil", &["apfs", "list"]);
 
         println!("\nRESULT");
